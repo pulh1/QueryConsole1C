@@ -9,6 +9,7 @@ from parsergen.parser_ir import (
     BindScalar, ConstructNode, DispatchValue, ParseBranchValue, RepeatLoop,
     ResolvedRegion, ReturnConstant, ValueBranchIr, WrapValue, sequence_result,
 )
+from parsergen.python_semantic_codegen import generate_python_semantic_parser
 from parsergen.recursion_plan import IrSite, child_site
 from parsergen.result_analysis import analyze_results
 from tests.test_direct_render_analysis import (
@@ -161,6 +162,59 @@ def test_decorator_in_an_unreachable_alternative_has_no_receivers() -> None:
     facts = _analyze(replace(ir, productions=(replace(production, decision=decision), *others)))
     assert facts.production_constructors["S"] == {"Fallback"}
     assert facts.wrap_targets == {ROOT: set()}
+
+
+@pytest.mark.parametrize("body", [
+    "(A | B) <Seed> Owner => <R>",
+    "(A | B)* <Seed> Owner => <R>",
+    "(<Seed> | <Other>) Owner => <R>",
+    "(<Seed> | <Other>) Owner => <R>?",
+])
+def test_failing_prefix_or_seed_prevents_a_false_decorator_conflict(body) -> None:
+    ir = _build_ir(
+        f"<S> ::= {body}\n<Seed> ::= @Seed SEED\n<Other> ::= @Other OTHER\n"
+        "<R> ::= @Parent Owner += A"
+    )
+    *prefix, wrapper = ir.productions[0].alternatives[0].operations
+    group = prefix[0] if prefix else wrapper.seed
+    blocked = ExitDecision if isinstance(group, RepeatLoop) else CommitAlternative
+    group = replace(group, decision=_without(group.decision, blocked))
+    if prefix:
+        ir = _replace_body(ir, group, wrapper)
+    else:
+        ir = _replace_body(ir, replace(wrapper, seed=group))
+    plan = plan_execution(ir)
+    facts = analyze_results(ir, plan)
+    assert facts.production_constructors["S"] == set()
+    assert facts.wrap_targets == {IrSite("S", 0, (("operation", len(prefix)),)): set()}
+    generated = generate_python_semantic_parser(ir.source_grammar, ir, {"start": "S"}, plan=plan)
+    parent = next(node for node in generated.ast_schema if node.name == "Parent")
+    assert [(field.name, field.category) for field in parent.fields] == [("Owner", "collection")]
+
+
+def test_late_failure_keeps_earlier_decorator_writes_but_cancels_the_result() -> None:
+    ir = _build_ir(
+        "<S> ::= <Seed> Owner => <R> (A | B)\n<Seed> ::= @Seed SEED\n<R> ::= @Parent ITEM"
+    )
+    wrapper, suffix = ir.productions[0].alternatives[0].operations
+    # A successful recognition-only operation can complete without returning a node.
+    assert _analyze(ir).production_constructors["S"] == {"Parent"}
+    suffix = replace(suffix, decision=_without(suffix.decision, CommitAlternative))
+    facts = _analyze(_replace_body(ir, wrapper, suffix))
+    assert facts.wrap_targets == {ROOT: {"Parent"}}
+    assert facts.production_constructors["S"] == set()
+
+
+def test_failing_binding_cancels_even_a_direct_constructor_result() -> None:
+    ir = _build_ir(
+        "<S> ::= @Holder Field = (A <Seed> | B <Other>)\n"
+        "<Seed> ::= @Seed SEED\n<Other> ::= @Other OTHER"
+    )
+    node, binding = ir.productions[0].alternatives[0].operations
+    value = binding.value
+    value = replace(value, decision=_without(value.decision, CommitAlternative))
+    facts = _analyze(_replace_body(ir, node, replace(binding, value=value)))
+    assert facts.production_constructors["S"] == set()
 
 
 @pytest.mark.parametrize("has_exit", [True, False])

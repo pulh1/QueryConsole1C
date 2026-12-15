@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 
 from parsergen.analysis import compute_analysis
+from parsergen.canonical_bsl_codegen import generate_canonical_parser
 from parsergen.decision_dag import CommitAlternative, ImmediateError
 from parsergen.grammar_parser import parse_grammar, parse_source_grammar
 from parsergen.lowering import lower_source_grammar
@@ -914,10 +915,82 @@ def test_direct_nested_region_constructor_preserves_outer_bindings(inner_name: s
     )
     direct = generate_python_semantic_parser(source, nested_ir, {"start": "S"})
 
-    _, direct_result = _execute(direct.module_text, [Token("FIRST"), Token("SECOND"), Token("LAST")])
+    namespace = _execute_without_parse(direct.module_text)
+    calls = []
+    for name in {"Node", inner_name}:
+        _record_constructor_calls(namespace, name, calls)
+    direct_result = namespace["GeneratedParser"]().parse(
+        [Token("FIRST", end=1), Token("SECOND", start=2, end=3), Token("LAST", start=4, end=5)],
+        "start",
+    )
 
     assert direct_result.First == "FIRST"
     assert direct_result.Last == "LAST"
+    assert calls == [(inner_name, (2, 3)), ("Node", (0, 5))]
+
+
+def test_bsl_nested_constructor_has_its_own_binding_target() -> None:
+    _, ir, source = _generate("<S> ::= @Outer First = FIRST Last = LAST")
+    production, = ir.productions
+    alternative, = production.alternatives
+    node, first, last = alternative.operations
+    inner = replace(node, constructor="Inner")
+    region = ResolvedRegion((inner, first), None, first.source_span)
+    alternative = replace(alternative, operations=(node, region, last))
+    ir = replace(ir, productions=(replace(production, alternatives=(alternative,)),))
+    text = generate_canonical_parser(source, ir, {"start": "S"}).module_text
+    assert "ЭтотУзел = ЭлементыМоделиЗапроса.Outer(" in text
+    inner_var = next(
+        line.strip().split(" = ")[0] for line in text.splitlines()
+        if " = ЭлементыМоделиЗапроса.Inner(" in line
+    )
+    assert inner_var != "ЭтотУзел"
+    assert f"{inner_var}.First = " in text
+    assert "ЭтотУзел.Last = " in text
+    assert "РезультатПродукции = ЭтотУзел;" in text
+
+
+def test_replaced_direct_constructor_runs_once_before_its_successor() -> None:
+    _, ir, source = _generate("<S> ::= @First A B")
+    production, = ir.productions
+    alternative, = production.alternatives
+    node, first, last = alternative.operations
+    alternative = replace(
+        alternative, operations=(node, first, replace(node, constructor="Last"), last),
+    )
+    ir = replace(ir, productions=(replace(production, alternatives=(alternative,)),))
+    generated = generate_python_semantic_parser(source, ir, {"start": "S"})
+    namespace = _execute_without_parse(generated.module_text)
+    calls = []
+    for name in ("First", "Last"):
+        _record_constructor_calls(namespace, name, calls)
+    result = namespace["GeneratedParser"]().parse([Token("A", end=1), Token("B", start=2, end=3)], "start")
+    assert type(result).__name__ == "Last"
+    assert calls == [("First", (0, 1)), ("Last", (0, 3))]
+
+
+@pytest.mark.parametrize("recursive_inner", [True, False])
+def test_recursive_region_does_not_mix_local_and_outer_builders(recursive_inner: bool) -> None:
+    _, ir, source = _generate("<S> ::= @Outer A Child = <S> | @End STOP")
+    production, = ir.productions
+    first, second = production.alternatives
+    node, token, call = first.operations
+    inner = replace(node, constructor="Inner")
+    if recursive_inner:
+        operations = (node, token, ResolvedRegion((inner, call), None, first.source_span))
+    else:
+        binding = replace(call, property="Inside", value=token)
+        operations = (node, ResolvedRegion((inner, binding), None, first.source_span), call)
+    production = replace(production, alternatives=(replace(first, operations=operations), second))
+    ir = replace(ir, productions=(production,))
+    generated = generate_python_semantic_parser(source, ir, {"start": "S"})
+    namespace, result = _execute(generated.module_text, [Token("A"), Token("STOP")])
+    assert type(result) is namespace["Outer"]
+    if not recursive_inner:
+        assert type(result.Child) is namespace["End"]
+    bsl = generate_canonical_parser(source, ir, {"start": "S"}).module_text
+    assert "СтекПродолжений" not in bsl
+    assert "ЭтотУзел.Inside" not in bsl
 
 
 def test_direct_constructor_locals_are_unique_across_constructor_field_pairs() -> None:

@@ -159,6 +159,8 @@ class _DecisionTraversal:
                     production.decision,
                     arms,
                 ))
+            elif len(arms) != 1:
+                raise ValueError("an unconditional production needs exactly one alternative")
             elif any(arm.consumes for arm in arms):
                 raise ValueError("unconditional ConsumeKnownSymbol without a decision")
         if self.supplied is not None and self.supplied.keys() != self.decisions.keys():

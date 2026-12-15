@@ -330,9 +330,16 @@ class _DirectPythonRenderer:
         indent: str,
         site: IrSite,
         constructor_site: _ConstructorSite | None,
+        start: str = "start",
     ) -> tuple[list[str], _ConstructorSite | None]:
         lines: list[str] = []
+        inherited = constructor_site
         for index, operation in enumerate(operations):
+            if isinstance(operation, ConstructNode) and constructor_site is not inherited:
+                # A new direct constructor closes the preceding local builder.
+                # The enclosing sequence retains ownership of an inherited one.
+                assert constructor_site is not None
+                lines.append(f"{indent}{self._freeze_expression(constructor_site, start)}")
             operation_lines, constructor_site = self._render_operation(
                 operation, indent, child_site(site, "operation", index), constructor_site
             )
@@ -376,7 +383,9 @@ class _DirectPythonRenderer:
             return [f"{indent}self._consume_known({expected!r}, False)"], constructor_site
         if isinstance(operation, ResolvedRegion):
             region = child_site(site, "region", 0)
-            lines, _ = self._render_sequence(operation.operations, indent, region, constructor_site)
+            lines = self._render_sequence_result(
+                operation.operations, None, None, indent, region, constructor_site,
+            )
             result = (
                 "None" if operation.result_index is None
                 else self._value_name(child_site(region, "operation", operation.result_index))
@@ -418,9 +427,10 @@ class _DirectPythonRenderer:
             lines = [f"{indent}while True:", f"{indent}    {position} = self._position"]
             lines.extend(self._render_decision(
                 DecisionSite(site), operation.decision, indent + "    ",
-                lambda target, level: self._render_sequence(
-                    operation.branches[target.index].operations, level, target.body, constructor_site
-                )[0],
+                lambda target, level: self._render_sequence_result(
+                    operation.branches[target.index].operations, None, None,
+                    level, target.body, constructor_site,
+                ),
             ))
             lines.extend(
                 (
@@ -808,7 +818,9 @@ class _DirectPythonRenderer:
     ) -> list[str]:
         if result_index is None:
             raise ValueError("parse value branch is missing a result")
-        lines, _ = self._render_sequence(operations, indent, site, constructor_site)
+        lines = self._render_sequence_result(
+            operations, None, None, indent, site, constructor_site,
+        )
         result = self._value_name(child_site(site, "operation", result_index))
         lines.append(f"{indent}{target} = {result}")
         return lines
@@ -836,6 +848,7 @@ class _DirectPythonRenderer:
             indent,
             site,
             constructor_site,
+            start,
         )
         lines.extend(sequence_lines)
         if target is not None or isinstance(result, ConstructNode):

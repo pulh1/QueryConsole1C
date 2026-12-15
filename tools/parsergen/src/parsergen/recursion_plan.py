@@ -173,7 +173,7 @@ class _RecursionPlanner:
         operations: tuple[Operation, ...],
         sequence_liveness: SequenceLiveness,
     ) -> None:
-        if not operations or _contains_left_fold(operations):
+        if not operations or _requires_recursive_frame(operations):
             return
         admissible_suffix = [True] * (len(operations) + 1)
         for index in range(len(operations) - 1, -1, -1):
@@ -623,14 +623,11 @@ def _continuation_layout(
         for index in sorted(live_after - {call_index})
     ]
     for index, operation in enumerate(operations[:call_index]):
-        if isinstance(operation, WrapValue) and index in live_after:
-            # This prefix wrap has finished: its live operation_result already
-            # contains the applied seed. Only a suspended wrap needs that seed
-            # separately (the call-index case below).
-            continue
         _append_continuation_slots(slots, operation, index)
     operation = operations[call_index]
     if isinstance(operation, WrapValue):
+        # Only a suspended wrap needs its seed. Completed prefix wraps already
+        # applied theirs and survive as operation_result only when live.
         slots.append(ContinuationSlot("wrap_seed", call_index))
     elif isinstance(operation, (AppendCollection, ExtendCollection)):
         slots.append(ContinuationSlot("collection_accumulator", call_index))
@@ -722,8 +719,6 @@ def _append_continuation_slots(
                 _append_nested_builder_slots(slots, nested)
         for nested in operation.exit_operations:
             _append_nested_builder_slots(slots, nested)
-    elif isinstance(operation, WrapValue):
-        slots.append(ContinuationSlot("wrap_seed", index))
 
 
 def _append_nested_builder_slots(
@@ -778,8 +773,18 @@ def _contains_continuation_state(operations: tuple[Operation, ...]) -> bool:
     )
 
 
-def _contains_left_fold(operations: tuple[Operation, ...]) -> bool:
-    return any(isinstance(operation, LeftFold) for operation in _walk_operations(operations))
+def _requires_recursive_frame(operations: tuple[Operation, ...]) -> bool:
+    # Continuation slots belong to a single builder in the outer sequence.
+    # Nested or replaced builders need distinct fields and source positions.
+    owner = sequence_result(operations, None)
+    for operation in _walk_operations(operations):
+        if isinstance(operation, LeftFold):
+            return True
+        if isinstance(operation, ConstructNode):
+            if operation is not owner:
+                return True
+            owner = None
+    return False
 
 
 def _walk_operations(operations: tuple[Operation, ...]):

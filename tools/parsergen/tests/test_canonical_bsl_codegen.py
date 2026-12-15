@@ -5,7 +5,7 @@ from dataclasses import replace
 from parsergen.analysis import compute_analysis
 from parsergen.canonical_bsl_codegen import generate_canonical_parser
 from parsergen.grammar_parser import parse_grammar
-from parsergen.parser_ir import Dispatch, ResolvedRegion, build_parser_ir
+from parsergen.parser_ir import ConstructNode, Dispatch, ResolvedRegion, build_parser_ir
 from parsergen.recursion_plan import analyze_recursion_plan
 from parsergen.resolver import resolve_grammar
 
@@ -166,6 +166,24 @@ class CanonicalBslCodegenTests(unittest.TestCase):
         self.assertNotIn("НеТерминалS();", function)
         self.assertLess(function.index("Значение2.Next = Значение1;"),
                         function.index("СтекПродолжений.Добавить"))
+
+    def test_completed_wrap_shadowed_by_a_constructor_needs_no_saved_seed(self) -> None:
+        source, ir, entries = _build_ir(
+            "<S> ::= <Leaf> Next => <Wrapped> -= <S> | @End STOP\n"
+            "<Leaf> ::= @Leaf ITEM\n<Wrapped> ::= @Wrapped WRAP"
+        )
+        production, *others = ir.productions
+        recursive, stop = production.alternatives
+        node = ConstructNode("Node", recursive.source_span)
+        recursive = replace(recursive, operations=(node, *recursive.operations), result_index=1)
+        production = replace(production, alternatives=(recursive, stop))
+        ir = replace(ir, productions=(production, *others))
+
+        generated = generate_canonical_parser(source, ir, entries)
+        function = _function(generated.module_text, "НеТерминалS")
+        self.assertIn("ЭтотУзел = Продолжение.Узел;", function)
+        self.assertIn("РезультатПродукции = ЭтотУзел;", function)
+        self.assertNotIn('Продолжение.Вставить("Слот1"', function)
 
     # Mutation caught: fail to snapshot and restore the collection_accumulator
     # slot, allowing nested frames to share a collection receiver.

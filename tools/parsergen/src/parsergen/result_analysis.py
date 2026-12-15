@@ -75,18 +75,22 @@ class _ResultGraph:
         self, site: IrSite, operations: tuple[Operation, ...],
         selected: ConstructNode | int | None, active: bool,
         fold: DecisionSite | None = None,
-    ) -> None:
-        if active and isinstance(selected, ConstructNode):
-            self.names[site].add(selected.constructor)
+    ) -> bool:
+        """Visit even dead suffixes for empty wrap facts. Only a completed body returns."""
         for index, op in enumerate(operations):
             child = child_site(site, "operation", index)
-            self.operation(child, op, active, fold)
-            if active and index == selected:
-                self.users[child].add(site)
+            active = self.operation(child, op, active, fold)
+        if active:
+            if isinstance(selected, ConstructNode):
+                self.names[site].add(selected.constructor)
+            elif selected is not None:
+                self.users[child_site(site, "operation", selected)].add(site)
+        return active
 
     def operation(
         self, site: IrSite, op: Operation | BoundValue, active: bool, fold: DecisionSite | None,
-    ) -> None:
+    ) -> bool:
+        """Can control pass this local operation? Calls are opaque, even for scalar results."""
         if isinstance(op, (ParseSymbol, DiscardSymbol)) and isinstance(op.symbol, NonterminalCall):
             if op.symbol.name not in self.productions:
                 raise ValueError(f"unknown production {op.symbol.name!r}")
@@ -98,61 +102,76 @@ class _ResultGraph:
                 self.users[fold].add(site)
         elif isinstance(op, ResolvedRegion):
             body = child_site(site, "region", 0)
-            self.sequence(body, op.operations, op.result_index, active, fold)
             self.users[body].add(site)
+            return self.sequence(body, op.operations, op.result_index, active, fold)
         elif isinstance(op, ParseBranchValue):
-            self.sequence(site, op.operations, op.result_index, active, fold)
+            return self.sequence(site, op.operations, op.result_index, active, fold)
         elif isinstance(op, DispatchValue):
+            completed = False
             for index, branch in enumerate(op.branches):
                 body = child_site(site, "value_branch", index)
-                self.operation(body, branch.value, active and body in self.branches, fold)
+                completed |= self.operation(body, branch.value, active and body in self.branches, fold)
                 self.users[body].add(site)
+            return completed
         elif isinstance(op, WrapValue):
-            self.operation(child_site(site, "seed", 0), op.seed, active, fold)
+            active = self.operation(child_site(site, "seed", 0), op.seed, active, fold)
             value = child_site(site, "value", 0)
-            self.operation(value, op.value, active, fold)
             self.users[value].add(site)
             self.wraps[site] = site
+            return self.operation(value, op.value, active, fold)
         elif isinstance(op, (
             BindScalar, AppendCollection, ExtendCollection, ConcatScalar, IncrementScalar,
         )):
-            self.operation(child_site(site, "value", 0), op.value, active, fold)
+            return self.operation(child_site(site, "value", 0), op.value, active, fold)
         elif isinstance(op, (Dispatch, RepeatLoop, OptionalBranch, WrapOptional)):
-            decision = DecisionSite(site)
-            if isinstance(op, WrapOptional):
-                seed = child_site(site, "seed", 0)
-                self.operation(seed, op.seed, active, fold)
-                self.wraps[site] = decision
-                self.users[decision].add(site)
-                if self.exits.get(decision) == ExitTarget("keep_seed"):
-                    self.users[seed].add(site)
-            for index, branch in enumerate(op.branches):
-                body = child_site(site, "branch", index)
-                target = self.branches.get(body)
-                selected = target.result_index if target else None
-                if isinstance(op, WrapOptional):
-                    selected = sequence_result(branch.operations, selected)
-                    self.users[body].add(decision)
-                elif self.decisions[decision].merge_result:
-                    self.users[body].add(site)
-                self.sequence(body, branch.operations, selected, active and target is not None, fold)
-            if isinstance(op, OptionalBranch):
-                self.sequence(
-                    child_site(site, "exit", 0), op.exit_operations, None,
-                    active and decision in self.exits, fold,
-                )
+            return self.group(site, op, active, fold)
         elif isinstance(op, LeftFold):
-            self.fold(site, op, active)
+            return self.fold(site, op, active)
+        return active
 
-    def fold(self, site: IrSite, op: LeftFold, active: bool) -> None:
+    def group(
+        self, site: IrSite, op: Dispatch | RepeatLoop | OptionalBranch | WrapOptional,
+        active: bool, fold: DecisionSite | None,
+    ) -> bool:
+        decision = DecisionSite(site)
+        exit_target = self.exits.get(decision)
+        completed = False
+        if isinstance(op, WrapOptional):
+            seed = child_site(site, "seed", 0)
+            active = self.operation(seed, op.seed, active, fold)
+            self.wraps[site] = decision
+            self.users[decision].add(site)
+            if active and exit_target == ExitTarget("keep_seed"):
+                self.users[seed].add(site)
+                completed = True
+        for index, branch in enumerate(op.branches):
+            body = child_site(site, "branch", index)
+            target = self.branches.get(body)
+            selected = target.result_index if target else None
+            if isinstance(op, WrapOptional):
+                selected = sequence_result(branch.operations, selected)
+                self.users[body].add(decision)
+            elif self.decisions[decision].merge_result:
+                self.users[body].add(site)
+            reachable = active and target is not None
+            completed |= self.sequence(body, branch.operations, selected, reachable, fold)
+        if isinstance(op, RepeatLoop):
+            return active and exit_target == ExitTarget("break")
+        if isinstance(op, OptionalBranch):
+            completed |= self.sequence(
+                child_site(site, "exit", 0), op.exit_operations, None,
+                active and exit_target == ExitTarget("optional_exit"), fold,
+            )
+        return completed
+
+    def fold(self, site: IrSite, op: LeftFold, active: bool) -> bool:
         accumulator = DecisionSite(site, "fold_step")
         has_base = False
         for index, branch in enumerate(op.base_branches):
             body = child_site(site, "base_branch", index)
             reachable = active and (op.base_decision is None or body in self.branches)
-            has_base |= reachable
             selected = sequence_result(branch.operations, branch.result_index)
-            self.sequence(body, branch.operations, selected, reachable)
+            has_base |= self.sequence(body, branch.operations, selected, reachable)
             self.users[body].add(accumulator)
         for index, branch in enumerate(op.recursive_branches):
             body = child_site(site, "recursive_branch", index)
@@ -162,5 +181,7 @@ class _ResultGraph:
             self.sequence(body, branch.operations, selected, reachable, accumulator)
             if target and target.update_accumulator:
                 self.users[body].add(accumulator)
-        if self.exits.get(accumulator) == ExitTarget("finish_fold"):
+        if has_base and self.exits.get(accumulator) == ExitTarget("finish_fold"):
             self.users[accumulator].add(site)
+            return True
+        return False

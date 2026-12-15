@@ -170,6 +170,7 @@ class _CanonicalBslGenerator:
         self._constructors: list[str] = []
         self._seen_constructors: set[str] = set()
         self._fold_left_values: list[str] = []
+        self._active_node: str | None = None
         self._recursion_rendering: _RecursionRendering | None = None
 
     def generate(self) -> GeneratedParser:
@@ -666,14 +667,14 @@ class _CanonicalBslGenerator:
         site: IrSite,
     ) -> tuple[list[str], str | None]:
         result = sequence_result(branch.operations, branch.result_index)
-        lines, values = self._render_operations(
+        lines, values, node = self._render_operations(
             branch.operations,
             indent,
             site,
             required_result_index=result if isinstance(result, int) else None,
         )
         if isinstance(result, ConstructNode):
-            return lines, "ЭтотУзел"
+            return lines, node
         if result is None:
             return lines, None
         value = values[result]
@@ -688,9 +689,10 @@ class _CanonicalBslGenerator:
         site: IrSite,
         *,
         required_result_index: int | None = None,
-    ) -> tuple[list[str], list[str | None]]:
+    ) -> tuple[list[str], list[str | None], str | None]:
         lines: list[str] = []
         values: list[str | None] = []
+        local_node = None
         rendering = self._recursion_rendering
         if rendering is not None and not site.trail:
             rendering.values = values
@@ -727,12 +729,23 @@ class _CanonicalBslGenerator:
                 rendered = [f"{indent}{self._symbol_call(operation.symbol)};"]
                 value = None
             else:
-                rendered, value = self._render_operation(
-                    operation, indent, operation_site
-                )
+                # Nested builders must never overwrite a live enclosing node.
+                # Bindings before a local constructor still use the parent.
+                parent = self._active_node
+                if isinstance(operation, ConstructNode) and local_node is None:
+                    local_node = "ЭтотУзел" if parent is None else self._new_temporary()
+                self._active_node = local_node or parent
+                try:
+                    rendered, value = self._render_operation(operation, indent, operation_site)
+                finally:
+                    self._active_node = parent
             lines.extend(rendered)
             values.append(value)
-        return lines, values
+        return lines, values, local_node
+
+    @property
+    def _node(self) -> str:
+        return self._active_node or "ЭтотУзел"
 
     def _render_operation(
         self,
@@ -762,7 +775,7 @@ class _CanonicalBslGenerator:
             lines.append(f"{indent}УстановитьТекущийТокен();")
             return lines, temporary
         if isinstance(operation, ResolvedRegion):
-            lines, values = self._render_operations(
+            lines, values, _ = self._render_operations(
                 operation.operations,
                 indent,
                 child_site(site, "region", 0),
@@ -781,7 +794,7 @@ class _CanonicalBslGenerator:
             self._record_constructor(operation.constructor)
             return (
                 [
-                    f"{indent}ЭтотУзел = ЭлементыМоделиЗапроса."
+                    f"{indent}{self._node} = ЭлементыМоделиЗапроса."
                     f"{operation.constructor}(ТекущийТокен);"
                 ],
                 None,
@@ -814,7 +827,7 @@ class _CanonicalBslGenerator:
                 (
                     f"{indent}Если {collection} <> Неопределено Тогда",
                     f"{indent}\tДля Каждого {item} Из {collection} Цикл",
-                    f"{indent}\t\tЭтотУзел.{operation.property}."
+                    f"{indent}\t\t{self._node}.{operation.property}."
                     f"Добавить({item});",
                     f"{indent}\tКонецЦикла;",
                     f"{indent}КонецЕсли;",
@@ -829,8 +842,8 @@ class _CanonicalBslGenerator:
             )
             validate_bsl_member_name(operation.property, "bound property")
             lines.append(
-                f"{indent}ЭтотУзел.{operation.property} = "
-                f"ЭтотУзел.{operation.property} + {expression};"
+                f"{indent}{self._node}.{operation.property} = "
+                f"{self._node}.{operation.property} + {expression};"
             )
             return lines, None
         if isinstance(operation, IncrementScalar):
@@ -855,8 +868,8 @@ class _CanonicalBslGenerator:
             return (
                 [
                     *lines,
-                    f"{indent}ЭтотУзел.{operation.property} = "
-                    f"ЭтотУзел.{operation.property} + 1;",
+                    f"{indent}{self._node}.{operation.property} = "
+                    f"{self._node}.{operation.property} + 1;",
                 ],
                 None,
             )
@@ -864,7 +877,7 @@ class _CanonicalBslGenerator:
             validate_bsl_member_name(operation.property, "bound property")
             return (
                 [
-                    f"{indent}ЭтотУзел.{operation.property} = "
+                    f"{indent}{self._node}.{operation.property} = "
                     f"{operation.value};"
                 ],
                 None,
@@ -911,11 +924,11 @@ class _CanonicalBslGenerator:
         lines, expression = self._render_bound_value(value, indent, site)
         if append:
             if property_name is None:
-                lines.append(f"{indent}ЭтотУзел.Добавить({expression});")
+                lines.append(f"{indent}{self._node}.Добавить({expression});")
             else:
                 validate_bsl_member_name(property_name, "bound property")
                 lines.append(
-                    f"{indent}ЭтотУзел.{property_name}."
+                    f"{indent}{self._node}.{property_name}."
                     f"Добавить({expression});"
                 )
         else:
@@ -923,7 +936,7 @@ class _CanonicalBslGenerator:
                 raise ValueError("scalar root binding is not supported")
             validate_bsl_member_name(property_name, "bound property")
             lines.append(
-                f"{indent}ЭтотУзел.{property_name} = {expression};"
+                f"{indent}{self._node}.{property_name} = {expression};"
             )
         return lines, None
 
@@ -944,7 +957,7 @@ class _CanonicalBslGenerator:
                 raise ValueError("fold-left value used outside LeftFold")
             return [], self._fold_left_values[-1]
         if isinstance(value, ParseBranchValue):
-            lines, values = self._render_operations(
+            lines, values, _ = self._render_operations(
                 value.operations,
                 indent,
                 site,
@@ -1009,9 +1022,10 @@ class _CanonicalBslGenerator:
 
         def render_step(target: BranchTarget, level: str) -> list[str]:
             branch = fold.recursive_branches[target.index]
-            body, _ = self._render_operations(branch.operations, level, target.body)
+            body, _, node = self._render_operations(branch.operations, level, target.body)
             if target.update_accumulator:
-                body.append(f"{level}{accumulator} = ЭтотУзел;")
+                assert node is not None
+                body.append(f"{level}{accumulator} = {node};")
             return body
 
         lines.append(f"{indent}Пока Истина Цикл")
@@ -1042,7 +1056,7 @@ class _CanonicalBslGenerator:
 
         def render_branch(target: BranchTarget, level: str) -> list[str]:
             branch = dispatch.branches[target.index]
-            body, values = self._render_operations(
+            body, values, _ = self._render_operations(
                 branch.operations,
                 level,
                 target.body,
@@ -1058,7 +1072,7 @@ class _CanonicalBslGenerator:
 
         def render_exit(level: str) -> list[str]:
             assert isinstance(dispatch, OptionalBranch)
-            body, _ = self._render_operations(
+            body, _, _ = self._render_operations(
                 dispatch.exit_operations, level, child_site(site, "exit", 0)
             )
             if result is not None:
@@ -1159,7 +1173,7 @@ class _CanonicalBslGenerator:
         site: IrSite,
     ) -> tuple[list[str], None]:
         def render_branch(target: BranchTarget, level: str) -> list[str]:
-            body, _ = self._render_operations(
+            body, _, _ = self._render_operations(
                 repeat.branches[target.index].operations, level, target.body
             )
             return body
