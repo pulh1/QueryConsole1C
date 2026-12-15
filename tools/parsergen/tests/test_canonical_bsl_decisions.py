@@ -117,7 +117,7 @@ class CanonicalBslDecisionTests(unittest.TestCase):
         # A P X END STOP selects U. Its inner state must not activate the
         # remaining outer entry for A C or B D when END has been consumed.
         source, parser_ir, entries = _build_ir(
-            "<S> ::= ((A C | B D) | (<U> | <V>) END) STOP\n"
+            "<S> ::= ((A C | B D) | -= (<U> | <V>) END) STOP\n"
             "<U> ::= A P X | B P X | B R\n"
             "<V> ::= A P Y | B P Y | A T",
             k=3,

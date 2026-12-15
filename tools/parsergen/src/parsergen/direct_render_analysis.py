@@ -39,6 +39,7 @@ from .parser_ir import (
     Dispatch,
     DispatchValue,
     ExtendCollection,
+    FoldLeftValue,
     IncrementScalar,
     LeftFold,
     Operation,
@@ -257,6 +258,15 @@ class _DecisionTraversal:
             )
         if isinstance(operation, (Dispatch, RepeatLoop, OptionalBranch, WrapOptional)):
             cost = 1
+            merge_result = False
+            if isinstance(operation, (Dispatch, OptionalBranch)):
+                # The optional exit supplies an absent value separately.
+                # Only committing arms must agree on the result slot.
+                merge_result = produces_transparent_value(operation)
+                if not merge_result and any(
+                    branch.result_index is not None for branch in operation.branches
+                ):
+                    raise ValueError("control-flow branches have inconsistent semantic results")
             exit_target = None
             exit_cost = 1
             exit_cursor = _Cursor()
@@ -286,10 +296,7 @@ class _DecisionTraversal:
                 self._branches(site, operation.branches),
                 exit_target,
                 exit_cost,
-                merge_result=(
-                    isinstance(operation, (Dispatch, OptionalBranch))
-                    and produces_transparent_value(operation)
-                ),
+                merge_result=merge_result,
                 exit_consumes=tuple(exit_cursor.consumes),
             ))
         if isinstance(operation, WrapValue):
@@ -325,6 +332,15 @@ class _DecisionTraversal:
         return 1
 
     def _bound_value(self, site: IrSite, value: object, cursor: _Cursor) -> int:
+        if isinstance(value, FoldLeftValue):
+            # The innermost fold owns the accumulator, including when a new
+            # fold's base occurs inside another fold's recursive step.
+            for kind, _ in reversed(site.trail):
+                if kind == "recursive_branch":
+                    return 1
+                if kind == "base_branch":
+                    break
+            raise ValueError("fold-left value used outside LeftFold recursive step")
         if isinstance(value, DispatchValue):
             cursor.offset = None
             arms = tuple(

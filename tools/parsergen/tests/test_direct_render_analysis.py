@@ -12,6 +12,7 @@ from parsergen.parser_ir import (
     CanonicalDecision,
     ConsumeKnownSymbol,
     DiscardSymbol,
+    FoldLeftValue,
     Operation,
     ParseBranchValue,
     ParserIr,
@@ -512,9 +513,10 @@ def test_recognition_only_suffix_does_not_replace_accumulator_with_its_result():
         )
 
 
-@pytest.mark.parametrize("right, merge", [("WORD", False), ("&WORD", True)])
-def test_dispatch_merges_result_only_with_an_available_value_on_every_arm(right, merge):
-    ir = _build_ir(f"<S> ::= (&NUMBER | {right})")
+@pytest.mark.parametrize("suffix", ["", "?"])
+@pytest.mark.parametrize("arms, merge", [("NUMBER | WORD", False), ("&NUMBER | &WORD", True)])
+def test_group_merges_consistent_branch_results_without_counting_optional_exit(suffix, arms, merge):
+    ir = _build_ir(f"<S> ::= ({arms}){suffix}")
     site = execution.DecisionSite(IrSite("S", 0, (("operation", 0),)))
     parser_plan = plan_execution(ir)
     decision = parser_plan.decisions[site]
@@ -523,6 +525,66 @@ def test_dispatch_merges_result_only_with_an_available_value_on_every_arm(right,
         execution.verify_execution_plan(
             ir, replace(parser_plan, decisions={site: replace(decision, merge_result=not merge)})
         )
+
+
+@pytest.mark.parametrize("suffix", ["", "?"])
+def test_group_cannot_silently_drop_a_result_from_one_branch(suffix):
+    ir = _build_ir(f"<S> ::= (A <X> | B){suffix} C\n<X> ::= @X X")
+    group = ir.productions[0].alternatives[0].operations[0]
+    assert [b.result_index for b in group.branches] == [1, None]
+    with pytest.raises(ValueError, match="inconsistent semantic results"):
+        plan_execution(ir)
+
+
+@pytest.mark.parametrize("suffix", ["", "?"])
+def test_constructor_side_effects_do_not_require_a_group_result(suffix):
+    ir = _build_ir(f"<S> ::= @Node (A Item = &N | B){suffix} C")
+    plan = plan_execution(ir)
+    site = execution.DecisionSite(IrSite("S", 0, (("operation", 1),)))
+    assert not plan.decisions[site].merge_result
+    execution.verify_execution_plan(ir, plan)
+
+
+def test_fold_left_value_requires_an_active_recursive_step():
+    ir = _build_ir("<S> ::= @Node Value = ITEM")
+    constructor, binding = ir.productions[0].alternatives[0].operations
+    bad = _replace_body(
+        ir, constructor, replace(binding, value=FoldLeftValue(binding.source_span))
+    )
+    with pytest.raises(ValueError, match="fold-left value"):
+        plan_execution(bad)
+    with pytest.raises(ValueError, match="fold-left value"):
+        execution.verify_execution_plan(bad, plan_execution(ir))
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_fold_base_cannot_read_an_uninitialized_accumulator(nested):
+    ir = _build_ir("<S> ::= @Node Left = <S> '+' Right = ITEM | @Leaf Value = ITEM")
+    fold = ir.productions[0].alternatives[0].operations[0]
+    base, step = fold.base_branches[0], fold.recursive_branches[0]
+    constructor, binding = base.operations
+    bad_binding = replace(binding, value=step.operations[1].value)
+    bad_base = replace(base, operations=(constructor, bad_binding))
+    bad_fold = replace(fold, base_branches=(bad_base,))
+    if nested:
+        # An enclosing step cannot initialize the new fold's accumulator.
+        outer = replace(step, operations=(*step.operations, bad_fold))
+        bad_fold = replace(fold, recursive_branches=(outer,))
+    with pytest.raises(ValueError, match="fold-left value"):
+        plan_execution(_replace_body(ir, bad_fold))
+
+
+def test_fold_left_value_stays_available_in_a_nested_step_operation():
+    ir = _build_ir("<S> ::= @Node Left = <S> '+' (Right = ITEM)? | @Leaf Value = ITEM")
+    fold = ir.productions[0].alternatives[0].operations[0]
+    step = fold.recursive_branches[0]
+    optional = step.operations[-1]
+    branch = optional.branches[0]
+    nested = replace(branch.operations[0], value=step.operations[1].value)
+    optional = replace(optional, branches=(replace(branch, operations=(nested,)),))
+    step = replace(step, operations=(*step.operations[:-1], optional))
+    ir = _replace_body(ir, replace(fold, recursive_branches=(step,)))
+    execution.verify_execution_plan(ir, plan_execution(ir))
 
 
 @pytest.mark.parametrize("corruption", ["body", "result", "offset", "transition"])

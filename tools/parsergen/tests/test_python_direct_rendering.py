@@ -1525,7 +1525,7 @@ def test_direct_local_continuation_preserves_builder_fields_changed_by_control(
     "grammar",
     (
         "<S> ::= (ITEM <S>) | ПУСТО",
-        "<S> ::= (ITEM <S> | STOP) | ПУСТО",
+        "<S> ::= (ITEM -= <S> | STOP) | ПУСТО",
     ),
     ids=("resolved-region", "dispatch"),
 )
