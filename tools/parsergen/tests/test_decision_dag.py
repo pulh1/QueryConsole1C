@@ -15,6 +15,7 @@ from parsergen.decision_dag import (
     build_decision_dag,
     evaluate_decision,
     validate_decision_dag,
+    validate_decision_structure,
 )
 from parsergen.canonical_select import (
     AlternativeOutcome,
@@ -135,6 +136,7 @@ class DecisionDagTests(unittest.TestCase):
         root = dag.nodes[dag.root]
         assert isinstance(root, LookaheadDecision)
         self.assertEqual(root.edges[0].predicate.token_types, ("$", "A"))
+        validate_decision_structure(dag)
         for token in ("$", "A"):
             self.assertEqual(evaluate_decision(dag, (token,)), ExitDecision(ExitOutcome("S", 1)))
         self.assertEqual(evaluate_decision(dag, ("?",)), ImmediateError(("$", "A", "B")))
@@ -325,29 +327,39 @@ class DecisionDagTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_decision_dag(source, corrupted)
 
+    def test_structural_validation_rejects_empty_test_but_allows_immediate_error(self) -> None:
+        dag = CanonicalDecisionDag("S", 1, 0, (LookaheadDecision(0, (), ()),), {})
+        with self.assertRaisesRegex(ValueError, "at least one edge"):
+            validate_decision_structure(dag)
+        validate_decision_structure(_replace_node(dag, 0, ImmediateError(())))
+
+    def test_structural_validation_rejects_a_probe_after_eof(self) -> None:
+        dag = build_decision_dag(_source("<S> ::= A X | A Y | B Z", k=2))
+        root = dag.nodes[dag.root]
+        assert isinstance(root, LookaheadDecision)
+        a, b = root.edges
+        self.assertIsInstance(dag.nodes[a.target], LookaheadDecision)
+        for tokens in (("$",), ("$", "A")):
+            with self.subTest(tokens=tokens):
+                eof = replace(a, predicate=TokenSetPredicate(tokens))
+                invalid = replace(root, expected=(*tokens, "B"), edges=(eof, b))
+                with self.assertRaisesRegex(ValueError, "EOF edge must target a leaf"):
+                    validate_decision_structure(_replace_node(dag, dag.root, invalid))
+
     def test_validator_rejects_wrong_derivative_target(self) -> None:
         source = _source("<S> ::= A X | A Y | B Z", k=2)
         dag = build_decision_dag(source)
         root = dag.nodes[dag.root]
         assert isinstance(root, LookaheadDecision)
-        target_b = next(
-            edge.target for edge in root.edges if "B" in edge.predicate.token_types
-        )
+        a, b = root.edges
         corrupted_root = replace(
             root,
-            edges=tuple(
-                replace(edge, target=target_b)
-                if "A" in edge.predicate.token_types
-                else edge
-                for edge in root.edges
-            ),
+            edges=(replace(a, target=b.target), replace(b, target=a.target)),
         )
-
-        with self.assertRaises(ValueError):
-            validate_decision_dag(
-                source,
-                _replace_node(dag, dag.root, corrupted_root),
-            )
+        corrupted = _replace_node(dag, dag.root, corrupted_root)
+        validate_decision_structure(corrupted)
+        with self.assertRaisesRegex(ValueError, "commits while multiple outcomes remain"):
+            validate_decision_dag(source, corrupted)
 
     def test_validator_rejects_wrong_offset(self) -> None:
         source = _source("<S> ::= A X | A Y | B Z", k=2)

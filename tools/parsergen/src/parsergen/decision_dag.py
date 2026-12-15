@@ -552,13 +552,15 @@ def _verifier_eof_outcomes(
 
 def _validated_targets(
     node: LookaheadDecision,
-    node_count: int,
+    nodes: tuple[DecisionNode, ...],
 ) -> dict[str, int]:
+    if not node.edges:
+        raise ValueError("DAG lookahead test must have at least one edge")
     targets: dict[str, int] = {}
     children: set[int] = set()
     previous: str | None = None
     for edge in node.edges:
-        if not 0 <= edge.target < node_count:
+        if not 0 <= edge.target < len(nodes):
             raise ValueError("DAG edge is out of range")
         if edge.target in children:
             raise ValueError("DAG edges have a duplicate target")
@@ -567,6 +569,8 @@ def _validated_targets(
         if not tokens or tuple(sorted(set(tokens))) != tokens:
             raise ValueError("DAG edge predicate must be sorted, unique, and non-empty")
         for token in tokens:
+            if token == "$" and isinstance(nodes[edge.target], LookaheadDecision):
+                raise ValueError("DAG EOF edge must target a leaf")
             if token in targets:
                 raise ValueError("DAG edge predicates overlap")
             targets[token] = edge.target
@@ -583,7 +587,7 @@ def validate_decision_structure(dag: CanonicalDecisionDag) -> dict[int, dict[str
     if not 0 <= dag.root < len(dag.nodes):
         raise ValueError("DAG root is out of range")
     return {
-        node_id: _validated_targets(node, len(dag.nodes))
+        node_id: _validated_targets(node, dag.nodes)
         for node_id, node in enumerate(dag.nodes)
         if isinstance(node, LookaheadDecision)
     }
