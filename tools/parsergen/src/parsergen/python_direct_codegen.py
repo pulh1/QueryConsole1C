@@ -42,6 +42,7 @@ from .parser_ir import (
     UndefinedValue,
     WrapOptional,
     WrapValue,
+    sequence_result,
 )
 from .recursion_plan import ContinuationLayout, IrSite, RecursiveCallSite, child_site
 from .source_model import SourceGrammar
@@ -66,12 +67,15 @@ class _LocalContinuationFinish:
     operation: Operation
     site: IrSite
     constructor_site: _ConstructorSite | None
-    result_index: int | None
+    result: ConstructNode | int | None
     operations: tuple[Operation, ...]
 
+    @property
+    def alternative_site(self) -> IrSite:
+        return IrSite(self.site.production, self.site.alternative, ())
+
     def operation_site(self, index: int) -> IrSite:
-        root = IrSite(self.site.production, self.site.alternative, ())
-        return child_site(root, "operation", index)
+        return child_site(self.alternative_site, "operation", index)
 
 
 _RenderBranch = Callable[[BranchTarget, str], list[str]]
@@ -168,7 +172,7 @@ class _DirectPythonRenderer:
         self._continuation_finishes: dict[int, _LocalContinuationFinish] = {}
         self._continuation_site_numbers: dict[object, int] = {}
         self._rendering_operations: tuple[Operation, ...] = ()
-        self._rendering_result_index: int | None = None
+        self._rendering_result: ConstructNode | int | None = None
         self._has_local_continuations = False
 
     def render(self) -> str:
@@ -283,19 +287,29 @@ class _DirectPythonRenderer:
         indent: str,
     ) -> list[str]:
         self._rendering_operations = operations
-        self._rendering_result_index = result_index
+        self._rendering_result = sequence_result(operations, result_index)
         body, constructor_site = self._render_sequence(operations, indent, site, None)
-        if constructor_site is not None:
-            result = self._freeze_expression(constructor_site, "start")
-        elif result_index is not None:
-            result = self._value_name(child_site(site, "operation", result_index))
-        else:
-            result = "None"
+        result = self._result_expression(self._rendering_result, site, constructor_site, "start")
         if self._has_local_continuations:
             body.extend((f"{indent}result = {result}", f"{indent}break"))
         else:
             body.append(f"{indent}return {result}")
         return body
+
+    def _result_expression(
+        self,
+        result: ConstructNode | int | None,
+        site: IrSite,
+        constructor_site: _ConstructorSite | None,
+        start: str,
+    ) -> str:
+        if isinstance(result, ConstructNode):
+            if constructor_site is None:
+                raise RuntimeError("branch constructor is missing")
+            return self._freeze_expression(constructor_site, start)
+        if result is None:
+            return "None"
+        return self._value_name(child_site(site, "operation", result))
 
     def _render_decision(
         self,
@@ -374,10 +388,17 @@ class _DirectPythonRenderer:
             result = value if self.plan.decisions[decision_site].merge_result else None
 
             def render_branch(target: BranchTarget, level: str) -> list[str]:
-                return self._render_sequence_result(
-                    operation.branches[target.index].operations, target.result_index,
-                    result, level, target.body, constructor_site,
+                # A group merges the explicit slot even when the branch also
+                # constructs a node for its side effects.
+                lines = self._render_sequence_result(
+                    operation.branches[target.index].operations, None,
+                    None, level, target.body, constructor_site,
                 )
+                if result is not None:
+                    assert target.result_index is not None
+                    slot = child_site(target.body, "operation", target.result_index)
+                    lines.append(f"{level}{result} = {self._value_name(slot)}")
+                return lines
 
             def render_exit(level: str) -> list[str]:
                 assert isinstance(operation, OptionalBranch)
@@ -509,7 +530,7 @@ class _DirectPythonRenderer:
             operation,
             site,
             constructor_site,
-            self._rendering_result_index,
+            self._rendering_result,
             self._rendering_operations,
         )
         if existing is not None and existing != finish:
@@ -598,7 +619,10 @@ class _DirectPythonRenderer:
         lines.extend(self._render_continuation_field_defaults(finish, indent + "    "))
         lines.extend(self._render_continuation_result_binding(finish, indent + "    "))
         lines.extend(self._render_continuation_suffix(finish, indent + "    "))
-        lines.append(f"{indent}    {self._continuation_finish_return(finish)}")
+        result = self._result_expression(
+            finish.result, finish.alternative_site, finish.constructor_site, "start"
+        )
+        lines.append(f"{indent}    return {result}")
         return lines
 
     def _render_continuation_field_defaults(
@@ -691,13 +715,6 @@ class _DirectPythonRenderer:
         raise TypeError(
             f"direct renderer cannot finish {type(operation).__name__} local continuation"
         )
-
-    def _continuation_finish_return(self, finish: _LocalContinuationFinish) -> str:
-        if finish.constructor_site is not None:
-            return f"return {self._freeze_expression(finish.constructor_site, 'start')}"
-        if finish.result_index is None:
-            return "return None"
-        return f"return {self._value_name(finish.operation_site(finish.result_index))}"
 
     def _render_continuation_unwind(self, indent: str) -> list[str]:
         finishes = tuple(self._continuation_finishes.values())
@@ -807,11 +824,11 @@ class _DirectPythonRenderer:
         *,
         start_override: str | None = None,
     ) -> list[str]:
-        has_construct = self._has_construct(operations)
+        result = sequence_result(operations, result_index)
         start = start_override or self._control_name("branch_start", site)
         lines = (
             []
-            if not has_construct or start_override is not None
+            if not isinstance(result, ConstructNode) or start_override is not None
             else [f"{indent}{start} = self._offset()"]
         )
         sequence_lines, branch_constructor = self._render_sequence(
@@ -821,18 +838,11 @@ class _DirectPythonRenderer:
             constructor_site,
         )
         lines.extend(sequence_lines)
-        if has_construct:
-            if branch_constructor is None:
-                raise RuntimeError("branch constructor is missing")
+        if target is not None or isinstance(result, ConstructNode):
             # A discarded branch still performs its observable constructor call.
             assign = f"{target} = " if target is not None else ""
-            lines.append(f"{indent}{assign}{self._freeze_expression(branch_constructor, start)}")
-        elif target is not None:
-            result = (
-                "None" if result_index is None
-                else self._value_name(child_site(site, "operation", result_index))
-            )
-            lines.append(f"{indent}{target} = {result}")
+            expression = self._result_expression(result, site, branch_constructor, start)
+            lines.append(f"{indent}{assign}{expression}")
         return lines
 
     def _render_wrap_value(
@@ -954,10 +964,6 @@ class _DirectPythonRenderer:
             self._active_fold_accumulator = previous
         lines.append(f"{indent}{target} = {accumulator}")
         return lines
-
-    @staticmethod
-    def _has_construct(operations: tuple[Operation, ...]) -> bool:
-        return any(isinstance(operation, ConstructNode) for operation in operations)
 
     @staticmethod
     def _control_name(kind: str, site: IrSite) -> str:

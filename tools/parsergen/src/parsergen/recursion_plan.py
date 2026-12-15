@@ -11,6 +11,7 @@ from .parser_ir import (
     BindScalar,
     ConcatScalar,
     ConsumeKnownSymbol,
+    ConstructNode,
     DiscardSymbol,
     Dispatch,
     DispatchValue,
@@ -27,7 +28,7 @@ from .parser_ir import (
     ResolvedRegion,
     WrapOptional,
     WrapValue,
-    ConstructNode,
+    sequence_result,
 )
 from .source_model import (
     SourceBinding,
@@ -135,25 +136,21 @@ class _RecursionPlanner:
         parser_ir: ParserIr,
     ) -> RecursionPlan:
         self._source_progress_spans = _source_progress_spans(source_grammar)
+        resultless = set()
         for production in parser_ir.productions:
+            has_result = False
             for alternative in production.alternatives:
+                result = sequence_result(alternative.operations, alternative.result_index)
+                if result is not None:
+                    has_result = True
                 self._sequence(
                     IrSite(production.name, alternative.index, ()),
                     alternative.operations,
-                    alternative.result_index,
+                    result if isinstance(result, int) else None,
                 )
-        self._resultless_productions = frozenset(
-            production.name
-            for production in parser_ir.productions
-            if all(
-                alternative.result_index is None
-                and not any(
-                    isinstance(operation, ConstructNode)
-                    for operation in alternative.operations
-                )
-                for alternative in production.alternatives
-            )
-        )
+            if not has_result:
+                resultless.add(production.name)
+        self._resultless_productions = frozenset(resultless)
         for production in parser_ir.productions:
             for alternative in production.alternatives:
                 site = IrSite(production.name, alternative.index, ())

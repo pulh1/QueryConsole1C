@@ -59,6 +59,7 @@ from .parser_ir import (
     WrapOptional,
     WrapValue,
     UndefinedValue,
+    sequence_result,
 )
 from .recursion_plan import (
     IrSite,
@@ -448,7 +449,8 @@ class _CanonicalBslGenerator:
             f"{indent}Продолжение = Новый Структура;",
             f'{indent}Продолжение.Вставить("Вид", {rendering.tags[call]});',
         ]
-        if any(isinstance(item, ConstructNode) for item in alternative.operations):
+        result = sequence_result(alternative.operations, alternative.result_index)
+        if isinstance(result, ConstructNode):
             lines.append(f'{indent}Продолжение.Вставить("Узел", ЭтотУзел);')
         for slot_index, slot in enumerate(call.layout.slots):
             expression = self._continuation_slot_expression(
@@ -503,11 +505,9 @@ class _CanonicalBslGenerator:
         indent: str,
     ) -> list[str]:
         assert call.layout is not None
-        has_node = any(
-            isinstance(item, ConstructNode) for item in alternative.operations
-        )
+        result = sequence_result(alternative.operations, alternative.result_index)
         lines: list[str] = []
-        if has_node:
+        if isinstance(result, ConstructNode):
             lines.append(f"{indent}ЭтотУзел = Продолжение.Узел;")
         saved_result: str | None = None
         for slot_index, slot in enumerate(call.layout.slots):
@@ -535,11 +535,11 @@ class _CanonicalBslGenerator:
                 suffix, indent, child_site(site, "operation", index)
             )
             lines.extend(suffix_lines)
-        if has_node:
+        if isinstance(result, ConstructNode):
             lines.append(f"{indent}РезультатПродукции = ЭтотУзел;")
         elif saved_result is not None:
             lines.append(f"{indent}РезультатПродукции = {saved_result};")
-        elif alternative.result_index is None:
+        elif result is None:
             lines.append(f"{indent}РезультатПродукции = Неопределено;")
         return lines
 
@@ -665,18 +665,18 @@ class _CanonicalBslGenerator:
         indent: str,
         site: IrSite,
     ) -> tuple[list[str], str | None]:
-        has_constructor = any(isinstance(op, ConstructNode) for op in branch.operations)
+        result = sequence_result(branch.operations, branch.result_index)
         lines, values = self._render_operations(
             branch.operations,
             indent,
             site,
-            required_result_index=None if has_constructor else branch.result_index,
+            required_result_index=result if isinstance(result, int) else None,
         )
-        if has_constructor:
+        if isinstance(result, ConstructNode):
             return lines, "ЭтотУзел"
-        if branch.result_index is None:
+        if result is None:
             return lines, None
-        value = values[branch.result_index]
+        value = values[result]
         if value is None:
             raise ValueError("transparent result operation has no value")
         return lines, value

@@ -88,6 +88,21 @@ def test_plan_classifies_safe_tail_continuation_and_unsafe_discard() -> None:
     _assert_contains_no_execution_ir(discard)
 
 
+@pytest.mark.parametrize("slot", [1, 2])
+def test_direct_constructor_supersedes_prefix_or_recursive_result_slot(slot: int) -> None:
+    source, ir = _build("<S> ::= @Node ITEM <S> | @End STOP")
+    production, = ir.productions
+    recursive, base = production.alternatives
+    recursive = replace(recursive, result_index=slot)
+    production = replace(production, alternatives=(recursive, base))
+
+    plan = analyze_recursion_plan(source, replace(ir, productions=(production,)))
+
+    call, = plan.sites
+    assert not call.result_flow
+    assert call.layout == ContinuationLayout((ContinuationSlot("span_start", 0),))
+
+
 # Mutation caught: infer iteration progress from the recursive call's
 # syntactic position, even after the source-linked IR prefix stops consuming.
 def test_plan_rejects_tail_site_without_proven_ir_progress() -> None:
