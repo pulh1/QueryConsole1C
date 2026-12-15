@@ -12,10 +12,11 @@ import pytest
 
 from parsergen import generate_python_semantic_parser as public_generate
 from parsergen.analysis import compute_analysis
+from parsergen.decision_dag import CommitAlternative, ImmediateError
 from parsergen.direct_render_analysis import ExecutionProfile, plan_execution
 from parsergen.grammar_parser import parse_grammar
 from parsergen.parser_ir import build_parser_ir
-from parsergen.python_semantic_codegen import _SchemaBuilder, generate_python_semantic_parser
+from parsergen.python_semantic_codegen import AstFieldSchema, generate_python_semantic_parser
 from parsergen.resolver import resolve_grammar
 
 
@@ -294,7 +295,125 @@ def test_wrapper_schema_rejects_missing_targets_despite_another_constructor() ->
     ir = replace(ir, productions=tuple(p for p in ir.productions if p.name != "Other"))
 
     with pytest.raises(ValueError, match="unknown production 'Other'"):
-        _SchemaBuilder(ir).build()
+        public_generate(ir.source_grammar, ir, {"start": "S"})
+
+
+@pytest.mark.parametrize(
+    ("body", "child_fields"),
+    [
+        ("B", ()),
+        ("Owner += B", (AstFieldSchema("Owner", "collection"),)),
+    ],
+)
+def test_wrapper_schema_preserves_discarded_child_fields(
+    body: str, child_fields: tuple[AstFieldSchema, ...],
+) -> None:
+    _, _, generated, namespace = _generate(
+        "<S> ::= <Seed> Owner => <R>\n"
+        "<Seed> ::= @Seed SEED\n"
+        "<R> ::= @Parent A <Child>\n"
+        f"<Child> ::= @Child {body}"
+    )
+    assert [(node.name, node.fields) for node in generated.ast_schema] == [
+        ("Seed", ()),
+        ("Parent", (AstFieldSchema("Owner", "scalar"),)),
+        ("Child", child_fields),
+    ]
+    parser = namespace["GeneratedParser"]()
+    result = parser.parse([Token("SEED"), Token("A"), Token("B")], "start")
+    assert type(result) is namespace["Parent"]
+    assert type(result.Owner) is namespace["Seed"]
+
+
+def test_wrapper_schema_ignores_nested_optional_results_under_a_constructor() -> None:
+    _, _, generated, namespace = _generate(
+        "<S> ::= <Seed> Owner => <R>\n"
+        "<Seed> ::= @Seed SEED\n"
+        "<R> ::= @Parent A (<First> | <Second>)?\n"
+        "<First> ::= @First B\n"
+        "<Second> ::= @Second C"
+    )
+    assert {node.name: node.fields for node in generated.ast_schema} == {
+        "Seed": (),
+        "Parent": (AstFieldSchema("Owner", "scalar"),),
+        "First": (),
+        "Second": (),
+    }
+    parser = namespace["GeneratedParser"]()
+    for text in ("SEED A", "SEED A B", "SEED A C"):
+        result = parser.parse([Token(t) for t in text.split()], "start")
+        assert type(result) is namespace["Parent"]
+        assert type(result.Owner) is namespace["Seed"]
+
+
+def test_wrapper_schema_rejects_incompatible_field_on_actual_target() -> None:
+    with pytest.raises(ValueError, match=r"field Parent\.Owner has incompatible binding categories"):
+        _generate(
+            "<S> ::= <Seed> Owner => <R>\n"
+            "<Seed> ::= @Seed SEED\n"
+            "<R> ::= @Parent Owner += A"
+        )
+
+
+def test_unreachable_optional_wrap_declares_its_class_without_writing_a_field() -> None:
+    _, ir = _build_ir(
+        "<S> ::= @Safe OK | <Seed> Owner => <R>?\n"
+        "<Seed> ::= @Seed SEED\n"
+        "<R> ::= @Parent Owner += A"
+    )
+    start, *others = ir.productions
+    decision = start.decision
+    nodes = tuple(
+        ImmediateError(("OK",))
+        if isinstance(node, CommitAlternative) and node.outcome.alternative == 2
+        else node
+        for node in decision.dag.nodes
+    )
+    start = replace(start, decision=replace(decision, dag=replace(decision.dag, nodes=nodes)))
+    ir = replace(ir, productions=(start, *others))
+
+    generated = public_generate(ir.source_grammar, ir, {"start": "S"}, plan=plan_execution(ir))
+    assert {node.name: node.fields for node in generated.ast_schema} == {
+        "Safe": (),
+        "Parent": (AstFieldSchema("Owner", "collection"),),
+        "Seed": (),
+    }
+
+
+def test_wrapper_schema_follows_nested_binding_value_and_seed() -> None:
+    _, ir = _build_ir(
+        "<S> ::= @Root Part = (START | ELSE) | <Seed> Owner => <R>? | <Seed> Previous => <End>\n"
+        "<Seed> ::= @Seed SEED\n"
+        "<R> ::= @Parent Name = A\n"
+        "<End> ::= @End B",
+        k=2,
+    )
+    # Nest the optional decorator as the seed of the required one. The only
+    # declaration of Parent now lives inside the first branch of Part.
+    start, *others = ir.productions
+    root, inner, outer = start.alternatives
+    construct, binding = root.operations
+    first, second = binding.value.branches
+    nested = replace(outer.operations[0], seed=inner.operations[0])
+    branch = replace(first.value, operations=(*first.value.operations, nested), result_index=1)
+    dispatch = replace(binding.value, branches=(replace(first, value=branch), second))
+    root = replace(root, operations=(construct, replace(binding, value=dispatch)))
+    start = replace(start, alternatives=(root,), decision=None)
+    ir = replace(ir, productions=(start, *others))
+
+    generated = public_generate(ir.source_grammar, ir, {"start": "S"})
+    assert [(node.name, tuple(f.name for f in node.fields)) for node in generated.ast_schema] == [
+        ("Root", ("Part",)),
+        ("Parent", ("Name", "Owner")),
+        ("Seed", ()),
+        ("End", ("Previous",)),
+    ]
+    namespace = {}
+    exec(compile(generated.module_text, "<nested-parser>", "exec"), namespace)
+    parser = namespace["GeneratedParser"]()
+    result = parser.parse([Token(t) for t in ("START", "SEED", "A", "B")], "start")
+    assert result.Part.Previous.Name == "A"
+    assert type(result.Part.Previous.Owner) is namespace["Seed"]
 
 
 @pytest.mark.parametrize("body", ["(<Left> | -= R <Right>)", "(<Left> | -= R <Right>)?"])

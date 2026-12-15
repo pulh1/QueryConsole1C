@@ -1169,6 +1169,13 @@ class _ParserIrBuilder:
         return decision
 
 
+def sequence_result(
+    operations: tuple[Operation, ...], result_index: int | None
+) -> ConstructNode | int | None:
+    """The last direct constructor owns the result, otherwise use the explicit slot."""
+    return next((op for op in reversed(operations) if isinstance(op, ConstructNode)), result_index)
+
+
 def produces_transparent_value(operation: Operation) -> bool:
     """Whether a sequence may propagate this operation's result unchanged."""
     if isinstance(operation, (LeftFold, ReturnConstant)):

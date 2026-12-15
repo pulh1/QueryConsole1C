@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 
 from parsergen.analysis import compute_analysis
+from parsergen.canonical_bsl_codegen import generate_canonical_parser
 from parsergen.decision_dag import CommitAlternative, ImmediateError
 from parsergen.grammar_parser import parse_grammar, parse_source_grammar
 from parsergen.lowering import lower_source_grammar
@@ -876,10 +877,12 @@ def test_direct_bindings_in_nested_region_are_complete() -> None:
     )
 
 
-def test_direct_nested_region_constructor_preserves_outer_bindings() -> None:
-    _, parser_ir, source = _generate("<S> ::= @Node First = FIRST")
+@pytest.mark.parametrize("inner_name", ["Node", "Inner"])
+def test_direct_nested_region_constructor_preserves_outer_bindings(inner_name: str) -> None:
+    _, parser_ir, source = _generate("<S> ::= @Node First = FIRST Last = LAST")
     alternative = parser_ir.productions[0].alternatives[0]
-    construct, outer_binding = alternative.operations
+    construct, outer_binding, last = alternative.operations
+    inner = replace(construct, constructor=inner_name)
     inner_binding = replace(
         outer_binding,
         value=replace(
@@ -899,10 +902,11 @@ def test_direct_nested_region_constructor_preserves_outer_bindings() -> None:
                             construct,
                             outer_binding,
                             ResolvedRegion(
-                                (construct, inner_binding),
+                                (inner, inner_binding),
                                 None,
                                 inner_binding.source_span,
                             ),
+                            last,
                         ),
                     ),
                 ),
@@ -911,9 +915,104 @@ def test_direct_nested_region_constructor_preserves_outer_bindings() -> None:
     )
     direct = generate_python_semantic_parser(source, nested_ir, {"start": "S"})
 
-    _, direct_result = _execute(direct.module_text, [Token("FIRST"), Token("SECOND")])
+    namespace = _execute_without_parse(direct.module_text)
+    calls = []
+    for name in {"Node", inner_name}:
+        _record_constructor_calls(namespace, name, calls)
+    direct_result = namespace["GeneratedParser"]().parse(
+        [Token("FIRST", end=1), Token("SECOND", start=2, end=3), Token("LAST", start=4, end=5)],
+        "start",
+    )
 
     assert direct_result.First == "FIRST"
+    assert direct_result.Last == "LAST"
+    assert calls == [(inner_name, (2, 3)), ("Node", (0, 5))]
+
+
+def test_bsl_nested_constructor_has_its_own_binding_target() -> None:
+    _, ir, source = _generate("<S> ::= @Outer First = FIRST Last = LAST")
+    production, = ir.productions
+    alternative, = production.alternatives
+    node, first, last = alternative.operations
+    inner = replace(node, constructor="Inner")
+    region = ResolvedRegion((inner, first), None, first.source_span)
+    alternative = replace(alternative, operations=(node, region, last))
+    ir = replace(ir, productions=(replace(production, alternatives=(alternative,)),))
+    text = generate_canonical_parser(source, ir, {"start": "S"}).module_text
+    assert "ЭтотУзел = ЭлементыМоделиЗапроса.Outer(" in text
+    inner_var = next(
+        line.strip().split(" = ")[0] for line in text.splitlines()
+        if " = ЭлементыМоделиЗапроса.Inner(" in line
+    )
+    assert inner_var != "ЭтотУзел"
+    assert f"{inner_var}.First = " in text
+    assert "ЭтотУзел.Last = " in text
+    assert "РезультатПродукции = ЭтотУзел;" in text
+
+
+def test_replaced_direct_constructor_runs_once_before_its_successor() -> None:
+    _, ir, source = _generate("<S> ::= @First A B")
+    production, = ir.productions
+    alternative, = production.alternatives
+    node, first, last = alternative.operations
+    alternative = replace(
+        alternative, operations=(node, first, replace(node, constructor="Last"), last),
+    )
+    ir = replace(ir, productions=(replace(production, alternatives=(alternative,)),))
+    generated = generate_python_semantic_parser(source, ir, {"start": "S"})
+    namespace = _execute_without_parse(generated.module_text)
+    calls = []
+    for name in ("First", "Last"):
+        _record_constructor_calls(namespace, name, calls)
+    result = namespace["GeneratedParser"]().parse([Token("A", end=1), Token("B", start=2, end=3)], "start")
+    assert type(result).__name__ == "Last"
+    assert calls == [("First", (0, 1)), ("Last", (0, 3))]
+
+
+@pytest.mark.parametrize("recursive_inner", [True, False])
+def test_recursive_region_does_not_mix_local_and_outer_builders(recursive_inner: bool) -> None:
+    _, ir, source = _generate("<S> ::= @Outer A Child = <S> | @End STOP")
+    production, = ir.productions
+    first, second = production.alternatives
+    node, token, call = first.operations
+    inner = replace(node, constructor="Inner")
+    if recursive_inner:
+        operations = (node, token, ResolvedRegion((inner, call), None, first.source_span))
+    else:
+        binding = replace(call, property="Inside", value=token)
+        operations = (node, ResolvedRegion((inner, binding), None, first.source_span), call)
+    production = replace(production, alternatives=(replace(first, operations=operations), second))
+    ir = replace(ir, productions=(production,))
+    generated = generate_python_semantic_parser(source, ir, {"start": "S"})
+    namespace, result = _execute(generated.module_text, [Token("A"), Token("STOP")])
+    assert type(result) is namespace["Outer"]
+    if not recursive_inner:
+        assert type(result.Child) is namespace["End"]
+    bsl = generate_canonical_parser(source, ir, {"start": "S"}).module_text
+    assert "СтекПродолжений" not in bsl
+    assert "ЭтотУзел.Inside" not in bsl
+
+
+def test_recursive_wrapper_preserves_outer_constructor_across_its_seed() -> None:
+    from parsergen.parser_ir import ConstructNode
+
+    _, ir, source = _generate("<S> ::= <Leaf> Next => <S> | @End STOP\n<Leaf> ::= @Leaf ITEM")
+    production, leaf = ir.productions
+    first, second = production.alternatives
+    wrapper, = first.operations
+    span = first.source_span
+    seed = ResolvedRegion((ConstructNode("Inner", span), wrapper.seed), 1, span)
+    first = replace(
+        first, operations=(ConstructNode("Outer", span), replace(wrapper, seed=seed)), result_index=1,
+    )
+    ir = replace(ir, productions=(replace(production, alternatives=(first, second)), leaf))
+
+    bsl = generate_canonical_parser(source, ir, {"start": "S"}).module_text
+    assert "СтекПродолжений" not in bsl
+    assert "ЭтотУзел = ЭлементыМоделиЗапроса.Inner(" not in bsl
+    generated = generate_python_semantic_parser(source, ir, {"start": "S"})
+    namespace, result = _execute(generated.module_text, [Token("ITEM"), Token("STOP")])
+    assert type(result) is namespace["Outer"]
 
 
 def test_direct_constructor_locals_are_unique_across_constructor_field_pairs() -> None:
@@ -1835,6 +1934,32 @@ def test_direct_wrap_preserves_a_multi_constructor_wrapper_schema(
     )
 
 
+@pytest.mark.parametrize(
+    ("text", "constructor"),
+    [("SEED ITEM", "Leaf"), ("SEED ITEM + ITEM", "Binary")],
+)
+def test_direct_wrap_decorates_both_left_fold_results(text: str, constructor: str) -> None:
+    direct, _, _ = _generate(
+        "<S> ::= <Seed> Owner => <R>\n"
+        "<Seed> ::= @Seed SEED\n"
+        "<R> ::= @Binary Left = <R> '+' Right = ITEM | @Leaf Value = ITEM"
+    )
+    namespace, result = _execute(direct.module_text, [Token(t) for t in text.split()])
+
+    assert type(result) is namespace[constructor]
+    assert type(result.Owner) is namespace["Seed"]
+    assert [(node.name, tuple(f.name for f in node.fields)) for node in direct.ast_schema] == [
+        ("Seed", ()),
+        ("Leaf", ("Owner", "Value")),
+        ("Binary", ("Owner", "Left", "Right")),
+    ]
+    if constructor == "Binary":
+        assert result.Left.Owner is None
+        assert result.Left.Value == result.Right == "ITEM"
+    else:
+        assert result.Value == "ITEM"
+
+
 def test_recognition_only_fold_keeps_first_value_and_still_consumes_the_suffix():
     direct, _, _ = _generate("<S> ::= <S> '+' <T> | <T>\n<T> ::= &NUMBER")
     namespace = _execute_without_parse(direct.module_text)
@@ -1885,3 +2010,28 @@ def test_direct_left_fold_is_iterative_and_exact_for_2000_operators() -> None:
     assert spine[-1] == (0, 3, "+", "Term", "ITEM")
     assert (root_type, root_value) == ("Term", "ITEM")
     assert "fold_accumulator" in direct.module_text
+
+
+def test_merged_group_keeps_its_slot_and_executes_the_discarded_constructor() -> None:
+    from parsergen.parser_ir import ConstructNode
+
+    _, ir, source = _generate("<S> ::= (&A | &B)")
+    production, = ir.productions
+    alternative, = production.alternatives
+    group, = alternative.operations
+    first, second = group.branches
+    constructor = ConstructNode("Discarded", first.source_span)
+    first = replace(first, operations=(*first.operations, constructor))
+    group = replace(group, branches=(first, second))
+    production = replace(production, alternatives=(replace(alternative, operations=(group,)),))
+    generated = generate_python_semantic_parser(
+        source, replace(ir, productions=(production,)), {"start": "S"}
+    )
+    namespace = _execute_without_parse(generated.module_text)
+    calls = []
+    _record_constructor_calls(namespace, "Discarded", calls)
+
+    result = namespace["GeneratedParser"]().parse([Token("A", end=1, value=42)], "start")
+
+    assert result == 42
+    assert calls == [("Discarded", (0, 1))]

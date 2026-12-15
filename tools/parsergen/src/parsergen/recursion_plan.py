@@ -11,6 +11,7 @@ from .parser_ir import (
     BindScalar,
     ConcatScalar,
     ConsumeKnownSymbol,
+    ConstructNode,
     DiscardSymbol,
     Dispatch,
     DispatchValue,
@@ -27,7 +28,7 @@ from .parser_ir import (
     ResolvedRegion,
     WrapOptional,
     WrapValue,
-    ConstructNode,
+    sequence_result,
 )
 from .source_model import (
     SourceBinding,
@@ -135,25 +136,21 @@ class _RecursionPlanner:
         parser_ir: ParserIr,
     ) -> RecursionPlan:
         self._source_progress_spans = _source_progress_spans(source_grammar)
+        resultless = set()
         for production in parser_ir.productions:
+            has_result = False
             for alternative in production.alternatives:
+                result = sequence_result(alternative.operations, alternative.result_index)
+                if result is not None:
+                    has_result = True
                 self._sequence(
                     IrSite(production.name, alternative.index, ()),
                     alternative.operations,
-                    alternative.result_index,
+                    result if isinstance(result, int) else None,
                 )
-        self._resultless_productions = frozenset(
-            production.name
-            for production in parser_ir.productions
-            if all(
-                alternative.result_index is None
-                and not any(
-                    isinstance(operation, ConstructNode)
-                    for operation in alternative.operations
-                )
-                for alternative in production.alternatives
-            )
-        )
+            if not has_result:
+                resultless.add(production.name)
+        self._resultless_productions = frozenset(resultless)
         for production in parser_ir.productions:
             for alternative in production.alternatives:
                 site = IrSite(production.name, alternative.index, ())
@@ -176,7 +173,7 @@ class _RecursionPlanner:
         operations: tuple[Operation, ...],
         sequence_liveness: SequenceLiveness,
     ) -> None:
-        if not operations or _contains_left_fold(operations):
+        if not operations or _requires_recursive_frame(operations):
             return
         admissible_suffix = [True] * (len(operations) + 1)
         for index in range(len(operations) - 1, -1, -1):
@@ -626,14 +623,11 @@ def _continuation_layout(
         for index in sorted(live_after - {call_index})
     ]
     for index, operation in enumerate(operations[:call_index]):
-        if isinstance(operation, WrapValue) and index in live_after:
-            # This prefix wrap has finished: its live operation_result already
-            # contains the applied seed. Only a suspended wrap needs that seed
-            # separately (the call-index case below).
-            continue
         _append_continuation_slots(slots, operation, index)
     operation = operations[call_index]
     if isinstance(operation, WrapValue):
+        # Only a suspended wrap needs its seed. Completed prefix wraps already
+        # applied theirs and survive as operation_result only when live.
         slots.append(ContinuationSlot("wrap_seed", call_index))
     elif isinstance(operation, (AppendCollection, ExtendCollection)):
         slots.append(ContinuationSlot("collection_accumulator", call_index))
@@ -725,8 +719,6 @@ def _append_continuation_slots(
                 _append_nested_builder_slots(slots, nested)
         for nested in operation.exit_operations:
             _append_nested_builder_slots(slots, nested)
-    elif isinstance(operation, WrapValue):
-        slots.append(ContinuationSlot("wrap_seed", index))
 
 
 def _append_nested_builder_slots(
@@ -781,8 +773,18 @@ def _contains_continuation_state(operations: tuple[Operation, ...]) -> bool:
     )
 
 
-def _contains_left_fold(operations: tuple[Operation, ...]) -> bool:
-    return any(isinstance(operation, LeftFold) for operation in _walk_operations(operations))
+def _requires_recursive_frame(operations: tuple[Operation, ...]) -> bool:
+    # Continuation slots belong to a single builder in the outer sequence.
+    # Nested or replaced builders need distinct fields and source positions.
+    owner = sequence_result(operations, None)
+    for operation in _walk_operations(operations):
+        if isinstance(operation, LeftFold):
+            return True
+        if isinstance(operation, ConstructNode):
+            if operation is not owner:
+                return True
+            owner = None
+    return False
 
 
 def _walk_operations(operations: tuple[Operation, ...]):
@@ -798,11 +800,11 @@ def _walk_operations(operations: tuple[Operation, ...]):
                 yield from _walk_operations(branch.operations)
             yield from _walk_operations(operation.exit_operations)
         elif isinstance(operation, WrapOptional):
-            yield operation.seed
+            yield from _walk_operations((operation.seed,))
             for branch in operation.branches:
                 yield from _walk_operations(branch.operations)
         elif isinstance(operation, WrapValue):
-            yield operation.seed
+            yield from _walk_operations((operation.seed,))
             yield from _walk_bound_value_operations(operation.value)
         elif isinstance(operation, LeftFold):
             for branch in (*operation.base_branches, *operation.recursive_branches):

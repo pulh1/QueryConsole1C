@@ -821,6 +821,16 @@ def test_known_bound_value_must_cover_every_token_and_match_the_symbol(change):
         execution.verify_execution_plan(malformed, plan_execution(ir))
 
 
+def test_an_unconditional_production_requires_exactly_one_alternative():
+    ir = _build_ir("<S> ::= @Good YES | @Bad NO")
+    plan = replace(plan_execution(ir), decisions={})
+    malformed = replace(ir, productions=(replace(ir.productions[0], decision=None),))
+    with pytest.raises(ValueError, match="exactly one alternative"):
+        plan_execution(malformed)
+    with pytest.raises(ValueError, match="exactly one alternative"):
+        execution.verify_execution_plan(malformed, plan)
+
+
 def test_unconditional_known_consume_cannot_supplant_a_check():
     ir = _build_ir("<S> ::= ITEM")
     parse = ir.productions[0].alternatives[0].operations[0]

@@ -21,6 +21,14 @@ declarative bindings determine deterministic scalar, collection, concat,
 increment and constant fields. Spans describe input tokens, not grammar source
 coordinates.
 
+Schema discovery uses the common result analysis of the optimized IR and
+its verified execution plan. For `<Seed> Owner => <R>` with
+`<R> ::= @Parent A <Child>`, the parser still calls `Child`, but only
+`Parent` receives the wrapper field `Owner`. If `R` is a left fold, the
+field belongs to every possible returned node, including a base node when
+the parser takes zero steps. The Python target validates field names and
+binding categories and emits the dataclasses.
+
 AST constructor names may reuse Python built-in and dataclasses names. The
 renderer gives its dependencies distinct internal aliases and resolves
 constructors in the module namespace, so generated locals cannot shadow them.

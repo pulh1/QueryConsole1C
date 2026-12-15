@@ -53,6 +53,7 @@ from .parser_ir import (
     WrapOptional,
     WrapValue,
     produces_transparent_value,
+    sequence_result,
 )
 from .recursion_plan import (
     IrSite,
@@ -158,6 +159,8 @@ class _DecisionTraversal:
                     production.decision,
                     arms,
                 ))
+            elif len(arms) != 1:
+                raise ValueError("an unconditional production needs exactly one alternative")
             elif any(arm.consumes for arm in arms):
                 raise ValueError("unconditional ConsumeKnownSymbol without a decision")
         if self.supplied is not None and self.supplied.keys() != self.decisions.keys():
@@ -187,8 +190,9 @@ class _DecisionTraversal:
             BranchTarget(
                 site, index, body.result_index,
                 update_accumulator=(
-                    fold_step
-                    and any(isinstance(op, ConstructNode) for op in body.operations)
+                    fold_step and isinstance(
+                        sequence_result(body.operations, body.result_index), ConstructNode
+                    )
                 ),
             ),
             cost,
@@ -281,9 +285,7 @@ class _DecisionTraversal:
                 if not _provides_value(operation.seed):
                     raise ValueError(f"seed result unavailable at {site}")
                 for branch in operation.branches:
-                    if branch.result_index is None and not any(
-                        isinstance(op, ConstructNode) for op in branch.operations
-                    ):
+                    if sequence_result(branch.operations, branch.result_index) is None:
                         raise ValueError("returned-child decorator branch has no value")
                 cost += self._operation(child_site(site, "seed", 0), operation.seed, cursor)
                 exit_target = ExitTarget("keep_seed")
