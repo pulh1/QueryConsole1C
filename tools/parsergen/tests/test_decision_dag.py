@@ -102,24 +102,82 @@ class DecisionDagTests(unittest.TestCase):
             ),
         )
 
-    def test_path_grouped_decision_edges_union_duplicate_targets(self) -> None:
-        node = LookaheadDecision(
-            0,
-            ("A", "B", "C"),
-            (
-                DecisionEdge(TokenSetPredicate(("B",)), 7),
-                DecisionEdge(TokenSetPredicate(("C",)), 9),
-                DecisionEdge(TokenSetPredicate(("A",)), 7),
-            ),
+    def test_distinct_successors_commit_through_one_edge_per_target(self) -> None:
+        source = _source("<S> ::= <U> | B\n<U> ::= A P | C R | D P", k=2)
+        dag = build_decision_dag(source)
+        root = dag.nodes[dag.root]
+        assert isinstance(root, LookaheadDecision)
+        self.assertEqual(
+            tuple(edge.predicate.token_types for edge in root.edges),
+            (("A", "C", "D"), ("B",)),
+        )
+        self.assertEqual(dag.stats["shared_states"], 0)
+        first, second = decision_dag_module.decision_paths(dag)
+        self.assertEqual(first.facts[0].predicate.token_types, ("A", "C", "D"))
+        self.assertEqual(second.facts[0].predicate.token_types, ("B",))
+        self.assertEqual(first.leaf, CommitAlternative(AlternativeOutcome("S", 1)))
+        self.assertEqual(second.leaf, CommitAlternative(AlternativeOutcome("S", 2)))
+        for token in ("A", "C", "D"):
+            self.assertEqual(evaluate_decision(dag, (token,)), first.leaf)
+        self.assertEqual(build_decision_dag(source), dag)
+        self.assertEqual(
+            build_decision_dag(replace(source, languages=source.languages[::-1])),
+            dag,
         )
 
-        self.assertEqual(
-            decision_dag_module.grouped_decision_edges(node),
-            (
-                DecisionEdge(TokenSetPredicate(("A", "B")), 7),
-                DecisionEdge(TokenSetPredicate(("C",)), 9),
-            ),
+    def test_eof_and_token_share_a_single_exit_edge(self) -> None:
+        source = build_canonical_decision_source(
+            _analysis("<S> ::= <U> | B\n<U> ::= A | ПУСТО"),
+            "S",
+            exit_alternative=1,
         )
+        dag = build_decision_dag(source)
+        root = dag.nodes[dag.root]
+        assert isinstance(root, LookaheadDecision)
+        self.assertEqual(root.edges[0].predicate.token_types, ("$", "A"))
+        for token in ("$", "A"):
+            self.assertEqual(evaluate_decision(dag, (token,)), ExitDecision(ExitOutcome("S", 1)))
+        self.assertEqual(evaluate_decision(dag, ("?",)), ImmediateError(("$", "A", "B")))
+
+    def test_interned_tests_can_still_have_two_distinct_parents(self) -> None:
+        source = _source(
+            "<S> ::= <U> | <V>\n<U> ::= A P X | B P X | B R\n"
+            "<V> ::= A P Y | B P Y | A T",
+            k=3,
+        )
+        dag = build_decision_dag(source)
+        tests = [n for n in dag.nodes if isinstance(n, LookaheadDecision)]
+        self.assertEqual(len(tests), 4)
+        self.assertEqual(dag.stats["shared_states"], 3)
+        self.assertEqual(evaluate_decision(dag, ("A", "?")), ImmediateError(("P", "T")))
+        self.assertEqual(evaluate_decision(dag, ("B", "?")), ImmediateError(("P", "R")))
+        for prefix in ("A", "B"):
+            self.assertEqual(
+                evaluate_decision(dag, (prefix, "P", "?")), ImmediateError(("X", "Y"))
+            )
+        # Count the shared X/Y test once, irrespective of target code placement.
+        self.assertEqual(len(decision_dag_module.emitted_predicate_token_sets(dag)), 8)
+
+    def test_validator_rejects_parallel_edges_even_when_semantics_match(self) -> None:
+        source = _source("#N ::= A | C\n<S> ::= #N | B")
+        dag = build_decision_dag(source)
+        root = dag.nodes[dag.root]
+        assert isinstance(root, LookaheadDecision)
+        split = tuple(
+            DecisionEdge(TokenSetPredicate((token,)), _node_for_word(dag, (token,)))
+            for token in root.expected
+        )
+        with self.assertRaisesRegex(ValueError, "duplicate target"):
+            validate_decision_dag(source, _replace_node(dag, dag.root, replace(root, edges=split)))
+
+    def test_validator_rejects_noncanonical_order(self) -> None:
+        source = _source("<S> ::= A | B")
+        dag = build_decision_dag(source)
+        root = dag.nodes[dag.root]
+        assert isinstance(root, LookaheadDecision)
+        reversed_root = replace(root, edges=root.edges[::-1])
+        with self.assertRaisesRegex(ValueError, "order"):
+            validate_decision_dag(source, _replace_node(dag, dag.root, reversed_root))
 
     def test_decision_paths_reject_duplicate_offset_on_one_path(self) -> None:
         leaf = CommitAlternative(AlternativeOutcome("S", 1))

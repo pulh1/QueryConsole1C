@@ -7,16 +7,10 @@ from unittest.mock import patch
 import pytest
 
 from parsergen.analysis import compute_analysis
-from parsergen.canonical_select import AlternativeOutcome, TokenSetPredicate
-from parsergen.decision_dag import (
-    CanonicalDecisionDag,
-    CommitAlternative,
-    DecisionEdge,
-    LookaheadDecision,
-)
+from parsergen.decision_dag import CommitAlternative, ImmediateError
 from parsergen.grammar_parser import parse_grammar, parse_source_grammar
 from parsergen.lowering import lower_source_grammar
-from parsergen.direct_render_analysis import analyze_direct_render
+from parsergen.direct_render_analysis import DecisionSite, ExecutionProfile, plan_execution
 from parsergen.recursion_plan import (
     ContinuationSlot,
     IrSite,
@@ -24,7 +18,7 @@ from parsergen.recursion_plan import (
 )
 from parsergen.parser_ir import (
     AssignConstant,
-    CanonicalDecision,
+    ConsumeKnownSymbol,
     Dispatch,
     OptionalBranch,
     RepeatLoop,
@@ -33,9 +27,9 @@ from parsergen.parser_ir import (
     WrapOptional,
     build_parser_ir,
 )
-from parsergen.python_direct_codegen import _DirectPythonRenderer
 from parsergen.python_semantic_codegen import generate_python_semantic_parser
 from parsergen.resolver import resolve_grammar
+from tests.test_direct_render_analysis import _diamonds
 
 
 @dataclass(frozen=True)
@@ -322,7 +316,7 @@ def test_direct_parser_reuses_iterable_input_and_checks_full_consumption() -> No
         ("<S> ::= ITEM", [Token("BAD")], 1, (0, "BAD", ("ITEM",))),
         ("<S> ::= ITEM", [], 1, (0, "$", ("ITEM",))),
         ("<S> ::= ITEM", [Token("ITEM"), Token("ITEM")], 1, (1, "ITEM", ("$",))),
-        ("<S> ::= 'a' 'b' | 'a' 'c'", [Token("a"), Token("x")], 2, (0, "a", ("b", "c"))),
+        ("<S> ::= 'a' 'b' | 'a' 'c'", [Token("a"), Token("x")], 2, (1, "x", ("b", "c"))),
         ("<S> ::= 'a' 'b' | 'c'", [Token("a"), Token("x")], 1, (1, "x", ("b",))),
     ],
     ids=("bad", "eof", "trailing", "k2", "committed"),
@@ -347,6 +341,107 @@ def test_direct_errors_are_exact(
     )
     assert str(caught.value) == caught.value.args[0]
     assert (caught.value.position, caught.value.actual, caught.value.expected) == expected
+
+
+PATH_FACTS_GRAMMAR = (
+    "<S> ::= <Base> Child => <Choice>?\n"
+    "<Base> ::= @NewBase BASE\n"
+    "<Choice> ::= @NewBetween (NOT Inverted := Истина)? BETWEEN <Tail>\n"
+    "<Choice> ::= @NewIn (NOT Inverted := Истина)? IN <Tail>\n"
+    "<Tail> ::= VALUE"
+)
+SHARED_TEST_GRAMMAR = (
+    "<S> ::= <U> | <V>\n"
+    "<U> ::= A P X | B P X | B R\n"
+    "<V> ::= A P Y | B P Y | A T"
+)
+NAME_OR_CALL_GRAMMAR = (
+    "#Name ::= ID\n"
+    "<S> ::= @Chain Parts += <Member> ('.' Parts += <Member>)*\n"
+    "<Member> ::= @Reference Name = #Name | @Call Name = #Name '(' ')'"
+)
+
+
+@pytest.mark.parametrize(
+    ("tokens", "cursor", "position", "actual", "expected", "source_offset"),
+    [
+        ([Token("ID", "A", 0, 1), Token("ID", "B", 2, 3)], 0, 1, "ID", ("$", "(", "."), 2),
+        (
+            [
+                Token("ID", "Объект", 0, 6),
+                Token(".", ".", 6, 7),
+                Token("ID", "Поле", 7, 11),
+                Token("ID", "Третье", 12, 18),
+            ],
+            2, 3, "ID", ("$", "(", "."), 12,
+        ),
+        ([Token("ID", "F", 0, 1), Token("(", "(", 1, 2)], 2, 2, "$", (")",), 2),
+    ],
+    ids=("A B", "member", "F( with trailing trivia"),
+)
+def test_name_or_call_error_points_at_unexpected_token(
+    tokens, cursor, position, actual, expected, source_offset
+) -> None:
+    direct, _, _ = _generate(NAME_OR_CALL_GRAMMAR, k=2)
+    namespace = _execute_without_parse(direct.module_text)
+    parser = namespace["GeneratedParser"]()
+
+    with pytest.raises(namespace["GeneratedParseError"]) as raised:
+        parser.parse(tokens, "start")
+    error = raised.value
+    assert parser._position == cursor
+    assert (error.position, error.actual, error.expected) == (position, actual, expected)
+    point = tokens[error.position].start if error.position < len(tokens) else tokens[-1].end
+    assert point == source_offset
+
+
+@pytest.mark.parametrize(
+    ("grammar", "k", "types", "cursor", "position", "actual", "expected"),
+    [
+        (PATH_FACTS_GRAMMAR, 2, "BASE NOT BAD", 1, 2, "BAD", ("BETWEEN", "IN")),
+        (PATH_FACTS_GRAMMAR, 2, "BASE NOT", 1, 2, "$", ("BETWEEN", "IN")),
+        (SHARED_TEST_GRAMMAR, 3, "A P BAD", 0, 2, "BAD", ("X", "Y")),
+        (SHARED_TEST_GRAMMAR, 3, "B P", 0, 2, "$", ("X", "Y")),
+        (SHARED_TEST_GRAMMAR, 3, "A BAD", 0, 1, "BAD", ("P", "T")),
+        (SHARED_TEST_GRAMMAR, 3, "B BAD", 0, 1, "BAD", ("P", "R")),
+    ],
+    ids=("not-bad", "not-eof", "shared-bad", "shared-eof", "after-a", "after-b"),
+)
+def test_failed_probe_preserves_cursor_and_reports_its_own_expected_set(
+    grammar, k, types, cursor, position, actual, expected
+) -> None:
+    direct, _, _ = _generate(grammar, k=k)
+    namespace = _execute_without_parse(direct.module_text)
+    parser = namespace["GeneratedParser"]()
+
+    with pytest.raises(namespace["GeneratedParseError"]) as raised:
+        parser.parse([Token(kind) for kind in types.split()], "start")
+    error = raised.value
+    assert parser._position == cursor
+    assert (error.position, error.actual, error.expected) == (position, actual, expected)
+
+
+def test_explicit_error_leaf_reports_the_probe_that_selected_it() -> None:
+    _, parser_ir, source = _generate("<S> ::= A | A B", k=2)
+    production = parser_ir.productions[0]
+    decision = production.decision
+    nodes = tuple(
+        ImmediateError(("B",))
+        if isinstance(node, CommitAlternative) and node.outcome.alternative == 1
+        else node
+        for node in decision.dag.nodes
+    )
+    decision = replace(decision, dag=replace(decision.dag, nodes=nodes))
+    parser_ir = replace(parser_ir, productions=(replace(production, decision=decision),))
+    direct = generate_python_semantic_parser(source, parser_ir, {"start": "S"})
+    namespace = _execute_without_parse(direct.module_text)
+    parser = namespace["GeneratedParser"]()
+
+    with pytest.raises(namespace["GeneratedParseError"]) as raised:
+        parser.parse([Token("A")], "start")
+    error = raised.value
+    assert parser._position == 0
+    assert (error.position, error.actual, error.expected) == (1, "$", ("B",))
 
 
 def test_direct_identifier_mismatch_error_is_exact() -> None:
@@ -378,106 +473,80 @@ def test_direct_unknown_entrypoint_error_is_exact() -> None:
     assert str(caught.value) == "unknown entrypoint 'missing'"
 
 
-def test_direct_shared_decision_dag_renders_the_shared_node_once() -> None:
-    _, parser_ir, source = _generate("<S> ::= A | B")
-    original = parser_ir.productions[0]
-    assert original.decision is not None
-    dag = CanonicalDecisionDag(
-        "S",
-        2,
-        0,
-        (
-            LookaheadDecision(
-                0,
-                ("A", "B"),
-                (
-                    DecisionEdge(TokenSetPredicate(("A",)), 1),
-                    DecisionEdge(TokenSetPredicate(("B",)), 2),
-                ),
-            ),
-            LookaheadDecision(
-                1,
-                ("C",),
-                (DecisionEdge(TokenSetPredicate(("C",)), 3),),
-            ),
-            LookaheadDecision(
-                1,
-                ("D",),
-                (DecisionEdge(TokenSetPredicate(("D",)), 3),),
-            ),
-            CommitAlternative(AlternativeOutcome("S", 1)),
-        ),
-        {},
-    )
-    decision = CanonicalDecision(original.decision.source, dag)
-    shared_ir = replace(
-        parser_ir,
-        productions=(replace(original, decision=decision),),
-    )
+@pytest.mark.parametrize(("budget", "form"), [(0, "shared_dispatch"), (100, "structured")])
+def test_direct_uses_the_supplied_placements_and_only_reaches_needed_tests(budget, form):
+    _, parser_ir, source = _generate(SHARED_TEST_GRAMMAR, k=3)
+    plan = plan_execution(parser_ir, ExecutionProfile(duplication_budget=budget))
+    site = DecisionSite(IrSite("S", None, ()))
+    assert plan.decisions[site].form == form
+    direct = generate_python_semantic_parser(source, parser_ir, {"start": "S"}, plan=plan)
+    root = direct.module_text.split("    def _p_0000(self):")[1].split("    def _p_0001(self):")[0]
+    assert root.count("self._type_at(2)") == (1 if budget == 0 else 2)
+    namespace = _execute_without_parse(direct.module_text)
+    probes = []
+    parser = _record_probes(namespace, probes)
+    for text in ("A T", "B R", "A P X", "B P X", "A P Y", "B P Y"):
+        probes.clear()
+        tokens = [Token(kind) for kind in text.split()]
+        parser.parse(tokens, "start")
+        assert parser._position == len(tokens)
+        assert ((0, 2) in probes) == (len(tokens) == 3)
 
-    direct = generate_python_semantic_parser(source, shared_ir, {"start": "S"})
+    for text, actual in (("A P BAD", "BAD"), ("B P", "$")):
+        probes.clear()
+        with pytest.raises(namespace["GeneratedParseError"]) as raised:
+            parser.parse([Token(kind) for kind in text.split()], "start")
+        error = raised.value
+        assert parser._position == 0
+        assert (error.position, error.actual, error.expected) == (2, actual, ("X", "Y"))
+        assert probes == [(0, 0), (0, 1), (0, 2)]
 
-    assert direct.module_text.count("decision_state == 3") == 1
+
+@pytest.mark.parametrize("budget", [0, 100])
+def test_nested_decisions_preserve_outer_continuations(budget):
+    grammar = (
+        "<S> ::= ((A C | B D) | -= (<U> | <V>) END) STOP\n"
+        "<U> ::= A P X | B P X | B R\n"
+        "<V> ::= A P Y | B P Y | A T"
+    )
+    _, parser_ir, source = _generate(grammar, k=3)
+    plan = plan_execution(parser_ir, ExecutionProfile(duplication_budget=budget))
+    direct = generate_python_semantic_parser(source, parser_ir, {"start": "S"}, plan=plan)
+    namespace = _execute_without_parse(direct.module_text)
+    parser = namespace["GeneratedParser"]()
+
+    for text in ("A P X END STOP", "B P Y END STOP", "A C STOP", "B D STOP", "B R END STOP"):
+        tokens = [Token(kind) for kind in text.split()]
+        parser.parse(tokens, "start")
+        assert parser._position == len(tokens)
+
+
+def test_direct_rejects_missing_sites_in_external_plan():
+    _, parser_ir, source = _generate(SHARED_TEST_GRAMMAR, k=3)
+    plan = replace(plan_execution(parser_ir), decisions={})
+    with pytest.raises(ValueError, match="missing decision"):
+        generate_python_semantic_parser(source, parser_ir, {"start": "S"}, plan=plan)
 
 
 def test_direct_shared_dag_size_is_linear_in_unique_nodes() -> None:
-    _, parser_ir, source = _generate("<S> ::= A | B")
-    original = parser_ir.productions[0]
-    assert original.decision is not None
-
-    def diamond_dag(depth: int) -> CanonicalDecisionDag:
-        nodes = []
-        for level in range(depth):
-            start = level * 3
-            left, right, next_node = start + 1, start + 2, start + 3
-            nodes.extend(
-                (
-                    LookaheadDecision(
-                        0,
-                        ("A", "B"),
-                        (
-                            DecisionEdge(TokenSetPredicate(("A",)), left),
-                            DecisionEdge(TokenSetPredicate(("B",)), right),
-                        ),
-                    ),
-                    LookaheadDecision(
-                        0,
-                        ("A", "B"),
-                        (DecisionEdge(TokenSetPredicate(("A", "B")), next_node),),
-                    ),
-                    LookaheadDecision(
-                        0,
-                        ("A", "B"),
-                        (DecisionEdge(TokenSetPredicate(("A", "B")), next_node),),
-                    ),
-                )
-            )
-        nodes.append(CommitAlternative(AlternativeOutcome("S", 0)))
-        return CanonicalDecisionDag("S", 1, 0, tuple(nodes), {})
-
     series: list[tuple[int, int, int]] = []
-    for depth in range(1, 6):
-        dag = diamond_dag(depth)
-        shared_ir = replace(
-            parser_ir,
-            productions=(
-                replace(
-                    original,
-                    decision=CanonicalDecision(original.decision.source, dag),
-                ),
-            ),
-        )
+    for depth in (2, 4, 8, 16, 32):
+        shared_ir = _diamonds(depth)
+        dag = shared_ir.productions[0].decision.dag
+        plan = plan_execution(shared_ir, ExecutionProfile(duplication_budget=0))
         module_text = generate_python_semantic_parser(
-            source,
-            shared_ir,
-            {"start": "S"},
+            shared_ir.source_grammar, shared_ir, {"start": "S"}, plan=plan
         ).module_text
 
-        assert module_text.count("decision_state = 0") == 1
-        assert all(
-            module_text.count(f"if decision_state == {node_index}:") == 1
-            for node_index in range(len(dag.nodes))
-        )
+        namespace = _execute_without_parse(module_text)
+        probes = []
+        parser = _record_probes(namespace, probes)
+        with pytest.raises(namespace["GeneratedParseError"]) as raised:
+            parser.parse([Token("A")] * (depth - 1), "start")
+        assert parser._position == 0
+        assert raised.value.position == depth - 1
+        assert raised.value.actual == "$"
+        assert probes == [(0, offset) for offset in range(depth)]
         series.append((len(dag.nodes), 2**depth, len(module_text)))
 
     base_nodes, _, base_size = series[0]
@@ -488,92 +557,215 @@ def test_direct_shared_dag_size_is_linear_in_unique_nodes() -> None:
     )
 
 
-def test_direct_path_facts_select_in_original_branch_order() -> None:
-    grammar = (
+def _record_probes(namespace, probes):
+    class RecordingParser(namespace["GeneratedParser"]):
+        def _type_at(self, offset):
+            probes.append((self._position, offset))
+            return super()._type_at(offset)
+
+    return RecordingParser()
+
+
+@pytest.mark.parametrize(
+    ("operator", "constructor", "inverted"),
+    [
+        ("BETWEEN", "NewBetween", None),
+        ("IN", "NewIn", None),
+        ("NOT BETWEEN", "NewBetween", True),
+        ("NOT IN", "NewIn", True),
+    ],
+)
+def test_direct_path_facts_run_the_selected_body_without_rechecking_tokens(
+    operator, constructor, inverted
+) -> None:
+    direct, _, _ = _generate(PATH_FACTS_GRAMMAR, k=2)
+    namespace = _execute_without_parse(direct.module_text)
+    probes = []
+    parser = _record_probes(namespace, probes)
+    tokens = [Token(kind) for kind in f"BASE {operator} VALUE".split()]
+
+    result = parser.parse(tokens, "start")
+
+    assert type(result) is namespace[constructor]
+    assert type(result.Child) is namespace["NewBase"]
+    assert result.Inverted is inverted
+    # BASE and VALUE still need ordinary validation. The decision already
+    # established the operator token(s), including both parts of NOT IN.
+    expected = [(0, 0), (1, 0)]
+    if inverted:
+        expected.append((1, 1))
+    assert probes == [*expected, (len(tokens) - 1, 0)]
+
+
+@pytest.mark.parametrize(
+    ("token", "value"),
+    [
+        (Token("ID", "ident", 2, 7), "ident"),
+        (Token("RAW", "raw", 2, 5), "RAW"),
+        (Token("NUMBER", "003", 2, 5), "003"),
+        (CountingToken(0), 0),
+    ],
+)
+def test_known_capture_uses_one_probe_and_preserves_the_terminal_value(token, value):
+    direct, _, _ = _generate(
+        "#Name ::= ID\n"
         "<S> ::= <Base> Child => <Choice>?\n"
         "<Base> ::= @NewBase BASE\n"
-        "<Choice> ::= @NewBetween (NOT Inverted := Истина)? BETWEEN <Tail>\n"
-        "<Choice> ::= @NewIn (NOT Inverted := Истина)? IN <Tail>\n"
-        "<Tail> ::= VALUE"
+        "<Choice> ::= @Num Value = &NUMBER | @Name Value = #Name | @Raw Value = RAW"
     )
-    parsed = parse_grammar(grammar, "path-facts.grammar")
-    assert parsed.diagnostics == () and parsed.grammar is not None
-    assert parsed.source_grammar is not None and parsed.lowering is not None
-    resolved = resolve_grammar(parsed.grammar)
-    assert resolved.diagnostics == () and resolved.grammar is not None
-    parser_ir = build_parser_ir(
-        parsed.source_grammar,
-        parsed.lowering,
-        resolved.grammar,
-        compute_analysis(resolved.grammar, 2, ("S",)),
-        entrypoint_productions=("S",),
-    )
-    wrapper = parser_ir.productions[0].alternatives[0].operations[0]
-    assert isinstance(wrapper, WrapOptional)
-    outcome = AlternativeOutcome("Choice", 1)
-    outcome_key = (outcome.production, outcome.alternative)
-    specialized = tuple(
-        branch for branch in wrapper.branches if branch.outcome == outcome
-    )
-    assert len(specialized) == 2
-    renderer = _DirectPythonRenderer(
-        parsed.source_grammar,
-        parser_ir,
-        {"start": "S"},
-        (),
-        analyze_direct_render(parser_ir),
-    )
+    namespace = _execute_without_parse(direct.module_text)
+    probes = []
+    parser = _record_probes(namespace, probes)
 
-    lines = renderer._render_branch_selection(
-        wrapper.branches,
-        "outcome",
-        "    ",
-        lambda branch, indent: [f"{indent}return {wrapper.branches.index(branch)!r}"],
-    )
-    namespace: dict[str, object] = {}
-    exec(
-        compile(
-            "def select(self, outcome):\n" + "\n".join(lines),
-            "<path-facts-selector>",
-            "exec",
-        ),
-        namespace,
-    )
+    result = parser.parse([Token("BASE"), token], "start")
 
-    class Probe:
-        def __init__(self, token_types: tuple[str, ...]) -> None:
-            self.token_types = token_types
+    assert result.Value == value
+    assert result.span == namespace["SourceSpan"](token.start, token.end)
+    assert probes == [(0, 0), (1, 0)]
+    if isinstance(token, CountingToken):
+        assert token.value_reads == 1
 
-        def _type_at(self, offset: int) -> str:
-            return self.token_types[offset] if offset < len(self.token_types) else "$"
 
-    select = namespace["select"]
-    between_index = wrapper.branches.index(specialized[0])
-    not_between_index = wrapper.branches.index(specialized[1])
-    assert select(Probe(("BETWEEN",)), outcome_key) == between_index
-    assert select(Probe(("NOT", "BETWEEN")), outcome_key) == not_between_index
+def test_failed_specialized_decision_does_not_repeat_probes_or_undo_prior_effects():
+    direct, _, _ = _generate(PATH_FACTS_GRAMMAR, k=2)
+    namespace = _execute_without_parse(direct.module_text)
+    probes = []
+    parser = _record_probes(namespace, probes)
+    base = namespace["NewBase"]
+    effects = []
 
-    generic_first = replace(specialized[0], path_facts=None)
-    ordered_lines = renderer._render_branch_selection(
-        (generic_first, specialized[0]),
-        "outcome",
-        "    ",
-        lambda branch, indent: [
-            f"{indent}return {'generic' if branch is generic_first else 'specialized'!r}"
-        ],
+    def construct_base(span):
+        effects.append(("base", span))
+        return base(span)
+
+    namespace["NewBase"] = construct_base
+    with pytest.raises(namespace["GeneratedParseError"]) as raised:
+        parser.parse([Token("BASE", start=1, end=5), Token("NOT"), Token("BAD")], "start")
+
+    assert effects == [("base", namespace["SourceSpan"](1, 5))]
+    assert parser._position == 1
+    assert raised.value.actual == "BAD"
+    assert probes == [(0, 0), (1, 0), (1, 1)]
+
+
+@pytest.mark.parametrize(("k", "depth"), [(2, 49), (3, 33)])
+@pytest.mark.parametrize("other", ["", " | Z"])
+def test_nested_choices_do_not_stack_each_probe_as_another_python_block(k, depth, other):
+    prefix = "A " * (k - 1)
+    grammar = (
+        "<S> ::= " + ("(" + prefix + "X ") * depth + "END"
+        + (" | " + prefix + "Y" + other + ")") * depth
     )
-    ordered_namespace: dict[str, object] = {}
-    exec(
-        compile(
-            "def select_ordered(self, outcome):\n" + "\n".join(ordered_lines),
-            "<ordered-path-facts-selector>",
-            "exec",
-        ),
-        ordered_namespace,
+    direct, _, _ = _generate(grammar, k=k)
+    tokens = ([Token("A")] * (k - 1) + [Token("X")]) * depth
+    _execute(direct.module_text, [*tokens, Token("END")])
+    if other:
+        _execute(direct.module_text, [*tokens[:-k], Token("Z")])
+
+
+def test_recursive_optional_wrapper_adds_its_field_to_the_returned_seed():
+    direct, _, _ = _generate("<S> ::= <Leaf> Child => <S>?\n<Leaf> ::= @Leaf ITEM")
+    namespace, root = _execute(direct.module_text, [Token("ITEM"), Token("ITEM")])
+    assert type(root.Child) is namespace["Leaf"]
+    assert root.Child.Child is None
+
+
+def test_optional_wrapper_returns_both_its_seed_and_its_wrapped_branch():
+    direct, _, _ = _generate(
+        "<S> ::= <Leaf> Child => <Rest>?\n<Rest> ::= <Leaf> Other => <Wrap>?\n"
+        "<Leaf> ::= @Leaf ITEM\n<Wrap> ::= @Wrap C"
     )
-    assert ordered_namespace["select_ordered"](
-        Probe(("BETWEEN",)), outcome_key
-    ) == "generic"
+    items = [Token("ITEM"), Token("ITEM")]
+    namespace, seed = _execute(direct.module_text, items)
+    assert type(seed.Child) is namespace["Leaf"]
+    namespace, wrapped = _execute(direct.module_text, [*items, Token("C")])
+    assert type(wrapped.Child) is type(wrapped.Other) is namespace["Leaf"]
+
+
+def test_long_common_prefix_compiles_and_reports_the_first_failed_probe():
+    prefix = 98
+    grammar = (
+        "<S> ::= " + "Q " * prefix + "<U> | " + "Q " * prefix + "<V>\n"
+        "<U> ::= A P X | B P X | B R\n<V> ::= A P Y | B P Y | A T"
+    )
+    direct, _, _ = _generate(grammar, k=prefix + 3)
+    tokens = [Token("Q")] * prefix
+    namespace, _ = _execute(direct.module_text, [*tokens, Token("A"), Token("P"), Token("X")])
+    parser = namespace["GeneratedParser"]()
+    with pytest.raises(namespace["GeneratedParseError"]) as error:
+        parser.parse([*tokens[:-1], Token("BAD")], "start")
+    assert error.value.position == prefix - 1
+    assert error.value.expected == ("Q",)
+    assert parser._position == 0
+
+
+def test_nested_inlining_keeps_the_original_specialized_choice():
+    direct, _, _ = _generate(
+        "#AB ::= A | B | C\n<S> ::= <Base> Child => <Choice>?\n"
+        "<Base> ::= @Base BASE\n<Choice> ::= @Target Type = #AB X | <Other>\n"
+        "<Other> ::= @One A Y | @Two B Y",
+        k=2,
+    )
+    namespace = _execute_without_parse(direct.module_text)
+    parser = namespace["GeneratedParser"]()
+    for suffix, name in [
+        ("AX", "Target"), ("BX", "Target"), ("CX", "Target"), ("AY", "One"), ("BY", "Two")
+    ]:
+        result = parser.parse([Token(t, t) for t in ("BASE", *suffix)], "start")
+        assert type(result) is namespace[name]
+        assert type(result.Child) is namespace["Base"]
+        if name == "Target":
+            assert result.Type == suffix[0]
+    with pytest.raises(namespace["GeneratedParseError"]) as error:
+        parser.parse([Token("BASE"), Token("C"), Token("Y")], "start")
+    assert (error.value.position, error.value.expected) == (2, ("X",))
+
+
+@pytest.mark.parametrize("other_paths", [62, 63])
+@pytest.mark.parametrize(("binding", "reads"), [("", 1), ("-= ", 0)])
+def test_token_value_reads_do_not_depend_on_path_budget(other_paths, binding, reads):
+    # NUMBER and EOF make the total 64 or 65, at or just beyond the limit.
+    direct, _, _ = _generate(
+        "<S> ::= <Base> Child => <Choice>?\n<Base> ::= @Base BASE\n"
+        f"<Choice> ::= @Opt {binding}&NUMBER X | "
+        + " | ".join(f"@Other{i} A{i}" for i in range(other_paths))
+    )
+    namespace = _execute_without_parse(direct.module_text)
+    parser = namespace["GeneratedParser"]()
+    for suffix in ("X", "BAD"):
+        number = CountingToken(15)
+        tokens = [Token("BASE"), number, Token(suffix)]
+        if suffix == "X":
+            parser.parse(tokens, "start")
+        else:
+            with pytest.raises(namespace["GeneratedParseError"]):
+                parser.parse(tokens, "start")
+        assert number.value_reads == reads
+
+
+def test_unproven_known_consume_is_rejected_before_rendering():
+    _, parser_ir, source = _generate("<S> ::= ITEM")
+    production = parser_ir.productions[0]
+    alternative = production.alternatives[0]
+    symbol = alternative.operations[0]
+    known = ConsumeKnownSymbol(symbol.symbol, True, ("ITEM",), symbol.source_span)
+    production = replace(production, alternatives=(replace(alternative, operations=(known,)),))
+    parser_ir = replace(parser_ir, productions=(production,))
+    with pytest.raises(ValueError):
+        generate_python_semantic_parser(source, parser_ir, {"start": "S"})
+
+
+def test_known_consume_never_advances_past_eof():
+    direct, _, _ = _generate("<S> ::= ITEM?")
+    namespace = _execute_without_parse(direct.module_text)
+    parser = namespace["GeneratedParser"]()
+    parser.parse([], "start")
+
+    with pytest.raises(namespace["GeneratedParseError"]) as raised:
+        parser._consume_known(("ITEM",), True)
+
+    assert parser._position == 0
+    assert (raised.value.position, raised.value.actual, raised.value.expected) == (0, "$", ("ITEM",))
 
 
 def test_direct_parser_supports_multiple_entrypoints() -> None:
@@ -985,7 +1177,7 @@ def test_direct_constructor_recursion_is_not_rendered_as_a_tail_loop() -> None:
     direct, parser_ir, _ = _generate(
         "<S> ::= @Node Value = ITEM <S> | @End STOP"
     )
-    analysis = analyze_direct_render(parser_ir)
+    analysis = plan_execution(parser_ir)
     method = "_p_0000"
     generated_production = direct.module_text.split(f"    def {method}(self):", 1)[1]
 
@@ -1106,7 +1298,7 @@ def test_bsl_shaped_optional_recursion_builds_1500_linked_nodes_iteratively(
     assert "self._p_0000()" not in direct.module_text.split(
         "    def _p_0000(self):", 1
     )[1]
-    assert len(analyze_direct_render(parser_ir).recursion_plan.sites) == 1
+    assert len(plan_execution(parser_ir).recursion_plan.sites) == 1
     for index in range(1_500):
         assert getattr(node, property_name) == "ITEM"
         assert node.span.start == index * item_width
@@ -1269,7 +1461,7 @@ def test_direct_tail_transform_matches_the_exact_safe_analysis_site() -> None:
     direct, parser_ir, _ = _generate(
         "<S> ::= ITEM <S> | @Node Value = MARK <S> | @End STOP"
     )
-    analysis = analyze_direct_render(parser_ir)
+    analysis = plan_execution(parser_ir)
     generated_production = direct.module_text.split("    def _p_0000(self):", 1)[1]
 
     assert {
@@ -1325,7 +1517,7 @@ def test_direct_local_continuation_preserves_builder_fields_changed_by_control(
     assert (getattr(result, property_name), getattr(result.Rest, property_name)) == expected
     assert all(
         call.layout is not None and slot in call.layout.slots
-        for call in analyze_direct_render(parser_ir).recursion_plan.sites
+        for call in plan_execution(parser_ir).recursion_plan.sites
     )
 
 
@@ -1341,7 +1533,7 @@ def test_direct_safe_tail_recursion_inside_final_control_region_is_iterative(
     grammar: str,
 ) -> None:
     direct, parser_ir, _ = _generate(grammar)
-    analysis = analyze_direct_render(parser_ir)
+    analysis = plan_execution(parser_ir)
     parser = _execute_without_parse(direct.module_text)["GeneratedParser"]()
     original_limit = sys.getrecursionlimit()
 
@@ -1366,7 +1558,7 @@ def test_direct_nested_tail_does_not_discard_a_live_enclosing_result(
     tokens: list[Token],
 ) -> None:
     direct, parser_ir, _ = _generate(grammar)
-    analysis = analyze_direct_render(parser_ir)
+    analysis = plan_execution(parser_ir)
     outer = next(
         item
         for item in analysis.recursion_plan.sequence_liveness
@@ -1408,7 +1600,7 @@ def test_direct_nested_resolved_region_does_not_discard_a_live_enclosing_result(
         ),
     )
     direct = generate_python_semantic_parser(source, nested_ir, {"start": "S"})
-    analysis = analyze_direct_render(nested_ir)
+    analysis = plan_execution(nested_ir)
     outer = next(
         item
         for item in analysis.recursion_plan.sequence_liveness
@@ -1427,7 +1619,7 @@ def test_direct_nested_resolved_region_does_not_discard_a_live_enclosing_result(
 
 def test_direct_nested_discarded_call_does_not_adopt_a_non_none_base_result() -> None:
     direct, parser_ir, _ = _generate("<S> ::= ITEM -= (<S>) | := Истина STOP")
-    analysis = analyze_direct_render(parser_ir)
+    analysis = plan_execution(parser_ir)
     outer = next(
         item
         for item in analysis.recursion_plan.sequence_liveness
@@ -1456,7 +1648,7 @@ def test_direct_nested_discarded_call_does_not_adopt_a_non_none_base_result() ->
 
 def test_direct_nested_discarded_call_does_not_adopt_an_implicit_constructor() -> None:
     direct, parser_ir, _ = _generate("<S> ::= ITEM -= (<S>) | @End STOP")
-    analysis = analyze_direct_render(parser_ir)
+    analysis = plan_execution(parser_ir)
 
     _, result = _execute(
         direct.module_text,
@@ -1495,7 +1687,7 @@ def test_direct_nested_resolved_discarded_call_does_not_adopt_a_non_none_base_re
         ),
     )
     direct = generate_python_semantic_parser(source, nested_ir, {"start": "S"})
-    analysis = analyze_direct_render(nested_ir)
+    analysis = plan_execution(nested_ir)
 
     _, result = _execute(
         direct.module_text,
@@ -1509,7 +1701,7 @@ def test_direct_nested_resolved_discarded_call_does_not_adopt_a_non_none_base_re
 
 def test_direct_nested_propagated_call_keeps_a_non_none_base_iterative() -> None:
     direct, parser_ir, _ = _generate("<S> ::= (ITEM <S>) | := Истина STOP")
-    analysis = analyze_direct_render(parser_ir)
+    analysis = plan_execution(parser_ir)
     parser = _execute_without_parse(direct.module_text)["GeneratedParser"]()
     original_limit = sys.getrecursionlimit()
 
@@ -1521,7 +1713,7 @@ def test_direct_nested_propagated_call_keeps_a_non_none_base_iterative() -> None
 
 def test_direct_nested_discarded_syntax_only_call_stays_iterative() -> None:
     direct, parser_ir, _ = _generate("<S> ::= ITEM -= (<S>) | STOP")
-    analysis = analyze_direct_render(parser_ir)
+    analysis = plan_execution(parser_ir)
     parser = _execute_without_parse(direct.module_text)["GeneratedParser"]()
     original_limit = sys.getrecursionlimit()
 
@@ -1544,7 +1736,7 @@ def test_direct_nested_recursion_does_not_transform_non_tail_or_live_sites(
 ) -> None:
     _, parser_ir, _ = _generate(grammar)
 
-    assert analyze_direct_render(parser_ir).recursion_plan.sites == ()
+    assert plan_execution(parser_ir).recursion_plan.sites == ()
 
 
 @pytest.mark.parametrize(
@@ -1641,6 +1833,18 @@ def test_direct_wrap_preserves_a_multi_constructor_wrapper_schema(
         namespace["SourceSpan"](0, 4),
         namespace["SourceSpan"](5, 11),
     )
+
+
+def test_recognition_only_fold_keeps_first_value_and_still_consumes_the_suffix():
+    direct, _, _ = _generate("<S> ::= <S> '+' <T> | <T>\n<T> ::= &NUMBER")
+    namespace = _execute_without_parse(direct.module_text)
+    parser = namespace["GeneratedParser"]()
+    first = CountingToken(1)
+    second = CountingToken(2)
+
+    assert parser.parse([first, Token("+"), second], "start") == 1
+    assert parser._position == 3
+    assert (first.value_reads, second.value_reads) == (1, 1)
 
 
 def test_direct_left_fold_is_iterative_and_exact_for_2000_operators() -> None:

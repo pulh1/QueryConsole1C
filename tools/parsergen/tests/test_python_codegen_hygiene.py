@@ -11,6 +11,15 @@ def test_ast_named_dataclass_does_not_replace_later_class_decorator():
     assert type(node.Value) is namespace["Child"]
 
 
+def test_ast_named_hasattr_does_not_shadow_collection_concat():
+    _, _, _, namespace = _generate(
+        "<S> ::= @hasattr Flag := Истина Values *= <Values>\n"
+        "<Values> ::= @Values += ITEM += ITEM"
+    )
+    result = namespace["GeneratedParser"]().parse([Token("ITEM"), Token("ITEM")], "start")
+    assert result.Values == ("ITEM", "ITEM")
+
+
 @pytest.mark.parametrize("definitions", [
     "#ID_X ::= A\n#ID_X ::= B",
     "#ID_X ::= B\n#ID_X ::= A\n#ID_X ::= B",

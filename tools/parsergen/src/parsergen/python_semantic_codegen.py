@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import keyword
 from typing import Mapping
 
-from .direct_render_analysis import analyze_direct_render
+from .direct_render_analysis import ParserExecutionPlan, plan_execution, verify_execution_plan
 from .model import NonterminalCall
 from .parser_ir import (
     AppendCollection,
@@ -76,6 +76,8 @@ def generate_python_semantic_parser(
     source: SourceGrammar,
     parser_ir: ParserIr,
     entrypoints: Mapping[str, str],
+    *,
+    plan: ParserExecutionPlan | None = None,
 ) -> GeneratedPythonSemanticParser:
     """Generate Python AST classes from canonical semantic Parser IR."""
     if source != parser_ir.source_grammar:
@@ -83,6 +85,10 @@ def generate_python_semantic_parser(
     _validate_python_call_contract(source)
     _validate_entrypoints(parser_ir, entrypoints)
     schema = _SchemaBuilder(parser_ir).build()
+    if plan is None:
+        plan = plan_execution(parser_ir)
+    else:
+        verify_execution_plan(parser_ir, plan)
     from .python_direct_codegen import render_direct_python_module
 
     return GeneratedPythonSemanticParser(
@@ -91,7 +97,7 @@ def generate_python_semantic_parser(
             parser_ir,
             entrypoints,
             schema,
-            analyze_direct_render(parser_ir),
+            plan,
         ),
         schema,
     )
@@ -310,6 +316,14 @@ class _SchemaBuilder:
                 result.update(self._value_constructors(operation, seen))
             elif isinstance(operation, ResolvedRegion):
                 result.update(self._result_constructors(operation.operations, seen))
+            elif isinstance(operation, WrapOptional):
+                # The exit returns the seed. Each successful branch returns
+                # its own node, which can itself be a nested decorator.
+                result.update(self._result_constructors((operation.seed,), seen))
+                for branch in operation.branches:
+                    result.update(self._result_constructors(branch.operations, seen))
+            elif isinstance(operation, WrapValue):
+                result.update(self._value_constructors(operation.value, seen))
         return result
 
     def _constructor(self, name: str) -> None:

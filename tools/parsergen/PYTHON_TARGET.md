@@ -31,7 +31,14 @@ names are rejected before rendering. Other BSL parameters and call expressions
 remain supported.
 
 The direct renderer uses ordinary production methods, locals, `if` and `while`.
-It consumes the common immutable `RecursionPlan` for exact eligible direct
+Both targets use the same `ParserExecutionPlan`. Each decision is addressed
+by its IR site and phase. The plan binds specialized branches and controls
+duplication of shared continuations. A reached test reads one token type
+for all of its predicates. On failure, `GeneratedParseError.position` is
+the zero-based index of the failed probe (or the end of the sequence).
+Looking ahead does not advance the parser cursor.
+
+The plan contains a common immutable `RecursionPlan` for eligible direct
 recursive call sites. A simple tail site becomes a production-local loop; a
 value-carrying site uses only the local continuation storage prescribed by the
 plan. Recursive eligibility, input-progress proof and result-flow analysis are

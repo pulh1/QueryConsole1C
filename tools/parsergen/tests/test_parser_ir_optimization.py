@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 import parsergen.parser_ir as parser_ir_module
+import parsergen.parser_ir_optimization as optimization
 from parsergen.analysis import compute_analysis
 from parsergen.canonical_bsl_codegen import generate_canonical_parser
 from parsergen.canonical_select import (
@@ -18,6 +19,7 @@ from parsergen.decision_dag import (
     build_decision_dag,
     evaluate_decision,
 )
+from parsergen.direct_render_analysis import plan_execution
 from parsergen.grammar_parser import parse_grammar
 from parsergen.model import Constant, IdentifierRef, Lexeme, NonterminalCall, Terminal
 from parsergen.parser_ir import (
@@ -441,6 +443,103 @@ class ParserIrSpecializationTests(unittest.TestCase):
         "<Choice> ::= #ID_Name? X\n"
         "<Choice> ::= @НовыйOther #ID_Name Y"
     )
+
+    def test_path_limit_preserves_unspecialized_actions_before_enumeration(self) -> None:
+        raw = _build_raw(self.PATH_FACTS_GRAMMAR, 2)
+        # Four commits plus the nullable exit. No path may be materialized
+        # when even the number of paths exceeds the specialization budget.
+        with (
+            patch.object(optimization, "MAX_PATH_SPECIALIZATION_PATHS", 4),
+            patch.object(optimization, "decision_paths", side_effect=AssertionError),
+        ):
+            after = optimize_parser_ir(raw)
+        wrapper = after.productions[0].alternatives[0].operations[0]
+        self.assertIsInstance(wrapper, WrapOptional)
+        self.assertTrue(all(branch.path_facts is None for branch in wrapper.branches))
+        for tail in ((), ("IN", "VALUE"), ("NOT", "BETWEEN", "VALUE")):
+            before_eval = _ActionTraceEvaluator(raw, ("BASE", *tail))
+            after_eval = _ActionTraceEvaluator(after, ("BASE", *tail))
+            self.assertEqual(before_eval.execute("S"), after_eval.execute("S"))
+            self.assertEqual(before_eval.trace, after_eval.trace)
+
+    def test_second_inline_does_not_invalidate_already_specialized_edges(self) -> None:
+        ir = _build(
+            "#AB ::= A | B | C\n"
+            "<S> ::= <Base> Child => <Choice>?\n"
+            "<Base> ::= @Base BASE\n"
+            "<Choice> ::= @Target Type = #AB X | <Other>\n"
+            "<Other> ::= @One A Y | @Two B Y",
+            2,
+        )
+        plan_execution(ir)
+        self.assertEqual(optimize_parser_ir(ir), ir)
+
+    def test_recursive_wrap_calls_keep_their_production_boundary(self) -> None:
+        for k, leaf in (
+            (1, "@Leaf ITEM Child := Неопределено"),
+            (2, "@Leaf LEAF Child = ITEM?"),
+        ):
+            with self.subTest(k=k):
+                ir = _build(f"<S> ::= <Leaf> Child => <S>?\n<Leaf> ::= {leaf}", k)
+                wrapper = ir.productions[0].alternatives[0].operations[0]
+                call = wrapper.branches[0].operations[0]
+                self.assertIsInstance(call, ParseSymbol)
+                self.assertIsInstance(call.symbol, NonterminalCall)
+                self.assertEqual(call.symbol.name, "S")
+                plan_execution(ir)
+
+    def test_external_caller_does_not_expand_recursive_wraps_between_passes(self) -> None:
+        for recursive in (
+            "<R> ::= <Leaf> Child => <R>?",
+            "<R> ::= <Leaf> Child => <Q>?\n<Q> ::= <Leaf> Child => <R>?",
+        ):
+            with self.subTest(recursive=recursive):
+                source = (
+                    "<S> ::= <Leaf> Child => <R>?\n"
+                    f"{recursive}\n"
+                    "<Leaf> ::= @Leaf ITEM Child := Неопределено"
+                )
+                ir = _build(source)
+                self.assertEqual(len(plan_execution(ir).decisions), 1 + recursive.count("::="))
+                self.assertEqual(optimize_parser_ir(ir), ir)
+                unused = "".join(f"\n<U{i}> ::= UNRELATED{i}" for i in range(24))
+                self.assertEqual(_build(source + unused).productions, ir.productions)
+
+    def test_unused_observable_token_payloads_survive_specialization(self) -> None:
+        ir = _build(
+            "#Name ::= ID\n"
+            "<S> ::= <Base> Child => <Choice>?\n"
+            "<Base> ::= @Base BASE\n"
+            "<Choice> ::= @NewNum &NUMBER | @NewName #Name | @Other ALT"
+        )
+        wrapper = ir.productions[0].alternatives[0].operations[0]
+        operations = {
+            op.proven_token_types: op.capture_value
+            for branch in wrapper.branches
+            for op in branch.operations
+            if isinstance(op, parser_ir_module.ConsumeKnownSymbol)
+        }
+        self.assertEqual(operations, {("NUMBER",): True, ("ID",): True, ("ALT",): False})
+        generated = generate_canonical_parser(ir.source_grammar, ir, {"Parse": "S"})
+        body = _function(generated.module_text, "S")
+        for field in ("Значение", "Лексема"):
+            self.assertRegex(
+                body, rf"= ТекущийТокен\.{field};\s+УстановитьТекущийТокен\(\);"
+            )
+
+    def test_nested_specialization_visits_only_the_proven_path(self) -> None:
+        raw = _build_raw(self.PATH_FACTS_GRAMMAR, 2)
+        enumerate_paths = optimization.decision_paths
+        wrapper = raw.productions[0].alternatives[0].operations[0]
+
+        def outer_paths_only(dag):
+            self.assertEqual(dag.production, wrapper.decision.dag.production)
+            return enumerate_paths(dag)
+
+        with patch.object(optimization, "decision_paths", side_effect=outer_paths_only):
+            after = optimize_parser_ir(raw)
+        wrapper = after.productions[0].alternatives[0].operations[0]
+        self.assertEqual(len(wrapper.branches), 4)
 
     def test_known_symbol_and_resolved_region_validate_their_contracts(self) -> None:
         raw = _build_raw("<S> ::= A")

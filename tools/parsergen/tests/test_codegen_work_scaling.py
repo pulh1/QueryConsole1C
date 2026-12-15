@@ -1,12 +1,12 @@
 """Bound repeated work with counters, never wall-clock timing assertions."""
 
 from dataclasses import replace
-from unittest.mock import patch
 
 import pytest
 
 from parsergen.analysis import compute_analysis
 from parsergen.canonical_bsl_codegen import generate_canonical_parser
+from parsergen.direct_render_analysis import plan_execution
 from parsergen.grammar_parser import parse_grammar
 from parsergen.parser_ir import build_parser_ir
 from parsergen.python_semantic_codegen import generate_python_semantic_parser
@@ -54,11 +54,8 @@ def test_nonrecursive_sequence_does_not_copy_quadratic_suffixes() -> None:
     assert operations.copied_items <= 4 * count
 
 
-@pytest.mark.parametrize("target, generate", [
-    ("parsergen.direct_render_analysis", generate_python_semantic_parser),
-    ("parsergen.canonical_bsl_codegen", generate_canonical_parser),
-])
-def test_renderer_does_not_compare_every_site_with_every_production(target, generate) -> None:
+@pytest.mark.parametrize("generate", [generate_python_semantic_parser, generate_canonical_parser])
+def test_renderer_does_not_compare_every_site_with_every_production(generate) -> None:
     # Mutation caught: filter the complete site list for each production.
     # Instrument equality on otherwise ordinary production-name strings; the
     # real planner and renderer still supply every decision and output byte.
@@ -75,15 +72,15 @@ def test_renderer_does_not_compare_every_site_with_every_production(target, gene
         f"<P{i}> ::= ITEM <P{i}> | STOP" for i in range(count)
     ))
     expected = generate(source, parser_ir, entries).module_text
-    plan = analyze_recursion_plan(source, parser_ir)
-    assert len(plan.sites) == count
-    plan = replace(plan, sites=tuple(
+    plan = plan_execution(parser_ir)
+    recursion = plan.recursion_plan
+    assert len(recursion.sites) == count
+    recursion = replace(recursion, sites=tuple(
         replace(call, site=replace(call.site, production=CountedName(call.site.production)))
-        for call in plan.sites
+        for call in recursion.sites
     ))
 
-    with patch(f"{target}.analyze_recursion_plan", return_value=plan):
-        generated = generate(source, parser_ir, entries)
+    generated = generate(source, parser_ir, entries, plan=replace(plan, recursion_plan=recursion))
 
     assert generated.module_text == expected
     assert CountedName.comparisons <= 10 * count
