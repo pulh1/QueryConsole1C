@@ -616,7 +616,7 @@ class _ParserIrBuilder:
                     BindingMode.WRAP,
                     BindingMode.WRAP_PREPEND,
                 ):
-                    if not result or not _produces_transparent_value(result[-1]):
+                    if not result or not produces_transparent_value(result[-1]):
                         raise ValueError(
                             "returned-child decorator has no semantic seed"
                         )
@@ -988,7 +988,7 @@ class _ParserIrBuilder:
         semantic_indices = tuple(
             index
             for index, operation in enumerate(operations)
-            if _produces_transparent_value(operation)
+            if produces_transparent_value(operation)
         )
         if not semantic_indices:
             semantic_indices = tuple(
@@ -1109,7 +1109,7 @@ class _ParserIrBuilder:
         semantic_indices = tuple(
             index
             for index, operation in enumerate(operations)
-            if _produces_transparent_value(operation)
+            if produces_transparent_value(operation)
         )
         if len(semantic_indices) > 1:
             raise ValueError(
@@ -1169,7 +1169,8 @@ class _ParserIrBuilder:
         return decision
 
 
-def _produces_transparent_value(operation: Operation) -> bool:
+def produces_transparent_value(operation: Operation) -> bool:
+    """Whether a sequence may propagate this operation's result unchanged."""
     if isinstance(operation, (LeftFold, ReturnConstant)):
         return True
     if isinstance(operation, ParseSymbol):
@@ -1193,13 +1194,13 @@ def _produces_transparent_value(operation: Operation) -> bool:
 
 def _bound_value_is_transparent(value: BoundValue) -> bool:
     if isinstance(value, ParseBranchValue):
-        return _produces_transparent_value(value.operations[value.result_index])
+        return produces_transparent_value(value.operations[value.result_index])
     if isinstance(value, DispatchValue):
         return bool(value.branches) and all(
             _bound_value_is_transparent(branch.value)
             for branch in value.branches
         )
-    return _produces_transparent_value(value)
+    return produces_transparent_value(value)
 
 def _binding_origin_kind(mode: BindingMode) -> BindingOriginKind:
     if mode is BindingMode.APPEND:

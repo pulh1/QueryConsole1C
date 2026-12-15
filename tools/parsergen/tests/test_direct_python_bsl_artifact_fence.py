@@ -10,7 +10,7 @@ from parsergen.config import load_config
 ROOT = Path(__file__).parents[3]
 EXPECTED_GIT_BLOBS = {
     "QueryConsoleZUP/src/DataProcessors/Парсер/ObjectModule.bsl":
-        "e1ef168aa409e4651569e34cdb2288624fa97cee566e5b976e4cd9becc83a0da",
+        "b0b1f813a2fed015e74ffabf546846248450ce4bbbc4561a23cb6d0c772fcce8",
     "QueryConsoleZUP/src/DataProcessors/Парсер/Templates/ТаблицаПервыхСимволовВариантов/Template.txt":
         "e26a6b3b4fe08455462145de3243338d5da1c8bbb657321a2162b0abe541e208",
     "QueryConsoleZUP/src/DataProcessors/Парсер/Templates/ОпределенияИдентификаторов/Template.txt":
@@ -18,7 +18,7 @@ EXPECTED_GIT_BLOBS = {
 }
 EXPECTED_GENERATED = {
     "object_module":
-        "4064d39fb8bfd6a0e9fde489692fb5b35c54634e14afea33e25931cd07fdb7ef",
+        "4a200f278e3435a462434af54d799f1780d4b5451d5393eca8b18bc28224d9bd",
     "select_template":
         "acb80f86f739d5a4a54fe7d6f2c85cdc57a2d664d779a1f1e51a0aaf54a059c1",
     "identifier_template":

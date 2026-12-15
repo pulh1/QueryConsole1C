@@ -12,9 +12,10 @@ import pytest
 
 from parsergen import generate_python_semantic_parser as public_generate
 from parsergen.analysis import compute_analysis
+from parsergen.direct_render_analysis import ExecutionProfile, plan_execution
 from parsergen.grammar_parser import parse_grammar
 from parsergen.parser_ir import build_parser_ir
-from parsergen.python_semantic_codegen import generate_python_semantic_parser
+from parsergen.python_semantic_codegen import _SchemaBuilder, generate_python_semantic_parser
 from parsergen.resolver import resolve_grammar
 
 
@@ -27,7 +28,7 @@ class Token:
     value: object | None = None
 
 
-def _generate(source: str, *, k: int = 1):
+def _build_ir(source: str, *, k: int = 1):
     parsed = parse_grammar(source, "grammar.txt")
     assert parsed.diagnostics == ()
     assert parsed.grammar is not None
@@ -44,6 +45,11 @@ def _generate(source: str, *, k: int = 1):
         analysis,
         entrypoint_productions=("S",),
     )
+    return parsed, parser_ir
+
+
+def _generate(source: str, *, k: int = 1):
+    parsed, parser_ir = _build_ir(source, k=k)
     generated = generate_python_semantic_parser(
         parsed.source_grammar,
         parser_ir,
@@ -246,6 +252,111 @@ except ValueError as error:
         "field Alpha.Child has incompatible binding categories",
         "field Alpha.Child has incompatible binding categories",
     ]
+
+
+def test_wrapper_schema_does_not_revisit_productions_for_every_path() -> None:
+    class CountedAlternatives(tuple):
+        visits = 0
+
+        def __iter__(self):
+            self.visits += 1
+            return super().__iter__()
+
+    def leaf_visits(depth: int) -> int:
+        source = "\n".join((
+            "<S> ::= <Seed> Child => <P0>",
+            "<Seed> ::= @Seed SEED",
+            *(f"<P{i}> ::= -= A{i} <P{i+1}> | -= B{i} <P{i+1}>" for i in range(depth)),
+            f"<P{depth}> ::= @Leaf END",
+        ))
+        _, ir = _build_ir(source)
+        leaf = ir.productions[-1]
+        counted = CountedAlternatives(leaf.alternatives)
+        ir = replace(ir, productions=(
+            *ir.productions[:-1], replace(leaf, alternatives=counted)
+        ))
+        generated = public_generate(ir.source_grammar, ir, {"start": "S"})
+        schema = {node.name: node for node in generated.ast_schema}
+        assert [field.name for field in schema["Leaf"].fields] == ["Child"]
+        return counted.visits
+
+    # Six extra diamonds add 64 times as many paths to the same leaf.
+    assert leaf_visits(10) == leaf_visits(4) > 0
+
+
+def test_wrapper_schema_rejects_missing_targets_despite_another_constructor() -> None:
+    _, ir = _build_ir(
+        "<S> ::= <Seed> Child => <Choice>\n"
+        "<Seed> ::= @Seed SEED\n"
+        "<Choice> ::= -= A <Other> | @Main B\n"
+        "<Other> ::= @Other OTHER"
+    )
+    ir = replace(ir, productions=tuple(p for p in ir.productions if p.name != "Other"))
+
+    with pytest.raises(ValueError, match="unknown production 'Other'"):
+        _SchemaBuilder(ir).build()
+
+
+@pytest.mark.parametrize("body", ["(<Left> | -= R <Right>)", "(<Left> | -= R <Right>)?"])
+def test_wrapper_schema_follows_the_result_of_each_group_branch(body: str) -> None:
+    _, _, _, namespace = _generate(
+        "<S> ::= <Seed> Child => <Choice>\n"
+        "<Seed> ::= @Seed SEED\n"
+        f"<Choice> ::= {body}\n"
+        "<Left> ::= @Left LEFT\n"
+        "<Right> ::= @Right RIGHT"
+    )
+    parser = namespace["GeneratedParser"]()
+    for text, name in (("SEED LEFT", "Left"), ("SEED R RIGHT", "Right")):
+        result = parser.parse([Token(t) for t in text.split()], "start")
+        assert type(result) is namespace[name]
+        assert type(result.Child) is namespace["Seed"]
+
+
+def test_mutually_recursive_wrappers_reach_all_constructors_from_both_sides() -> None:
+    _, _, _, namespace = _generate(
+        "<S> ::= -= X <Seed> First => <A> | -= Y <Seed> Second => <B>\n"
+        "<Seed> ::= @Seed SEED\n"
+        "<A> ::= -= TOB <B> | @ALeaf AEND\n"
+        "<B> ::= -= TOA <A> | @BLeaf BEND"
+    )
+    parser = namespace["GeneratedParser"]()
+    for text, leaf, field in (
+        ("X SEED TOB BEND", "BLeaf", "First"),
+        ("Y SEED TOA AEND", "ALeaf", "Second"),
+        ("X SEED TOB TOA AEND", "ALeaf", "First"),
+        ("Y SEED BEND", "BLeaf", "Second"),
+    ):
+        result = parser.parse([Token(t) for t in text.split()], "start")
+        assert type(result) is namespace[leaf]
+        assert type(getattr(result, field)) is namespace["Seed"]
+
+
+@pytest.mark.parametrize(("prefix_length", "repeated"), [(100, False), (96, True)])
+def test_python_rejects_excessive_indentation_in_a_verified_plan(
+    prefix_length: int, repeated: bool
+) -> None:
+    prefix = "Q " * prefix_length
+    choice = f"{prefix}A | {prefix}B"
+    body = f"({choice})*" if repeated else choice
+    _, ir = _build_ir("<S> ::= " + body, k=prefix_length + 1)
+    plan = plan_execution(ir, ExecutionProfile(max_inline_probe_depth=1000))
+
+    with pytest.raises(ValueError, match="Python.*indentation"):
+        public_generate(ir.source_grammar, ir, {"start": "S"}, plan=plan)
+
+
+def test_python_allows_a_large_probe_budget_when_the_emitted_blocks_fit() -> None:
+    prefix = "Q " * 96
+    _, ir = _build_ir(f"<S> ::= {prefix}A | {prefix}B", k=97)
+    plan = plan_execution(ir, ExecutionProfile(max_inline_probe_depth=1000))
+    generated = public_generate(ir.source_grammar, ir, {"start": "S"}, plan=plan)
+    namespace = {}
+    exec(compile(generated.module_text, "<deep-parser>", "exec"), namespace)
+
+    parser = namespace["GeneratedParser"]()
+    parser.parse([Token("Q")] * 96 + [Token("B")], "start")
+    assert parser._position == 97
 
 
 def test_malformed_ir_reports_unknown_value_production() -> None:

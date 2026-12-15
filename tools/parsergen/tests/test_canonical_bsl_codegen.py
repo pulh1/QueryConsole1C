@@ -445,14 +445,60 @@ class CanonicalBslCodegenTests(unittest.TestCase):
             'Неожиданный токен ""%3"""',
             module,
         )
-        self.assertIn("ТекущийТокен.НомерСтроки", module)
-        self.assertIn("ТекущийТокен.НомерСимвола", module)
-        self.assertIn("ТекущийТокен.Тип", module)
+        for suffix in ("", "ОжидаемыеТокены"):
+            procedure = module.split(
+                f"Процедура ВызватьИсключениеСинтаксическаяОшибка{suffix}(", 1
+            )[1].split("КонецПроцедуры", 1)[0]
+            self.assertIn("ТокенОшибки = ТокенПросмотра(Смещение);", procedure)
+            self.assertIn("ТокенОшибки.НомерСтроки", procedure)
+            self.assertIn("ТокенОшибки.НомерСимвола", procedure)
+            self.assertNotIn("ТекущийТокен", procedure)
+            if not suffix:
+                self.assertIn("ТокенОшибки.Тип = Неопределено", procedure)
+                self.assertIn("ТокенОшибки.Тип);", procedure)
         self.assertNotIn(
             '"Синтаксическая ошибка. Неожиданный токен " '
             "+ ТекущийТокен.Лексема",
             module,
         )
+
+    def test_failed_probe_reports_its_offset_without_advancing_the_cursor(self) -> None:
+        # NOT BAD and NOT EOF take the same fallback after testing offset 1.
+        function = _function(
+            _build(self.PATH_FACTS_GRAMMAR, k=2).module_text, "НеТерминалS"
+        )
+        self.assertRegex(
+            function,
+            r'Иначе\s+ВызватьИсключениеСинтаксическаяОшибкаОжидаемыеТокены\('
+            r'"""BETWEEN"", ""IN""", 1\);\s+КонецЕсли;',
+        )
+        deeper = _function(
+            _build("<S> ::= A P X | A P Y | B", k=3).module_text, "НеТерминалS"
+        )
+        self.assertIn('СинтаксическаяОшибка("P", Истина, 1);', deeper)
+        self.assertIn('ОшибкаОжидаемыеТокены("""X"", ""Y""", 2);', deeper)
+        wide = _function(
+            _build("<S> ::= A U | A W | A X | A Y", k=2).module_text,
+            "НеТерминалS",
+        )
+        self.assertIn('СинтаксическаяОшибка("S", Ложь, 1);', wide)
+
+    def test_buffer_only_fills_to_the_requested_offset_and_shifts_one_token(self) -> None:
+        for k in (1, 3):
+            with self.subTest(k=k):
+                module = _build("<S> ::= A B C", k=k).module_text
+                probe = _function(module, "ТокенПросмотра(")
+                self.assertIn("Пока БуферТокенов.Количество() <= Смещение Цикл", probe)
+                self.assertIn("БуферТокенов.Добавить(ЛексическийАнализатор.СледующийТокен());", probe)
+                self.assertIn("Возврат БуферТокенов[Смещение];", probe)
+                self.assertNotIn(".Удалить(", probe)
+                shift = module.split("Процедура УстановитьТекущийТокен()", 1)[1].split(
+                    "КонецПроцедуры", 1
+                )[0]
+                self.assertIn("Если БуферТокенов.Количество() > 0 Тогда", shift)
+                self.assertIn("БуферТокенов.Удалить(0);", shift)
+                self.assertIn("ТекущийТокен = ТокенПросмотра(0);", shift)
+                self.assertNotIn("БуферТокенов[1]", shift)
 
     def test_preserves_entrypoint_and_identifier_definition_order(self) -> None:
         generated = _build(

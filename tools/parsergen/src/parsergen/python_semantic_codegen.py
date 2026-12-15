@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import keyword
-from typing import Mapping
+from typing import Iterator, Mapping
 
-from .direct_render_analysis import analyze_direct_render
+from .direct_render_analysis import ParserExecutionPlan, plan_execution, verify_execution_plan
 from .model import NonterminalCall
 from .parser_ir import (
     AppendCollection,
@@ -26,6 +26,7 @@ from .parser_ir import (
     ResolvedRegion,
     WrapOptional,
     WrapValue,
+    produces_transparent_value,
 )
 from .source_model import (
     SourceBinding,
@@ -76,6 +77,8 @@ def generate_python_semantic_parser(
     source: SourceGrammar,
     parser_ir: ParserIr,
     entrypoints: Mapping[str, str],
+    *,
+    plan: ParserExecutionPlan | None = None,
 ) -> GeneratedPythonSemanticParser:
     """Generate Python AST classes from canonical semantic Parser IR."""
     if source != parser_ir.source_grammar:
@@ -83,18 +86,24 @@ def generate_python_semantic_parser(
     _validate_python_call_contract(source)
     _validate_entrypoints(parser_ir, entrypoints)
     schema = _SchemaBuilder(parser_ir).build()
+    if plan is None:
+        plan = plan_execution(parser_ir)
+    else:
+        verify_execution_plan(parser_ir, plan)
     from .python_direct_codegen import render_direct_python_module
 
-    return GeneratedPythonSemanticParser(
-        render_direct_python_module(
-            source,
-            parser_ir,
-            entrypoints,
-            schema,
-            analyze_direct_render(parser_ir),
-        ),
-        schema,
-    )
+    module_text = render_direct_python_module(source, parser_ir, entrypoints, schema, plan)
+    # Deep plans can hit either Python's static block limit (nested loops)
+    # or its indentation limit. Include method and loop scaffolding, and let
+    # the running compiler decide only for unusually deep generated code.
+    if "\n" + "    " * 20 in module_text:
+        try:
+            compile(module_text, "<generated-semantic-parser>", "exec", dont_inherit=True)
+        except SyntaxError as error:
+            raise ValueError(
+                f"Python target cannot compile the execution plan at line {error.lineno}: {error.msg}"
+            ) from error
+    return GeneratedPythonSemanticParser(module_text, schema)
 
 
 def _generate_direct_python_semantic_parser(
@@ -154,9 +163,7 @@ def _validate_entrypoints(
 class _SchemaBuilder:
     def __init__(self, parser_ir: ParserIr) -> None:
         self.parser_ir = parser_ir
-        self.productions_by_name = {
-            item.name: item for item in parser_ir.productions
-        }
+        self._production_results: dict[str, set[str]] = {}
         self.order: list[str] = []
         self.fields: dict[str, list[AstFieldSchema]] = {}
 
@@ -218,7 +225,7 @@ class _SchemaBuilder:
                         "collection" if operation.prepend else "scalar",
                     )
             elif isinstance(operation, WrapValue):
-                for target in sorted(self._value_constructors(operation.value)):
+                for target in sorted(self._result_constructors(operation.value)):
                     self._field(
                         target,
                         operation.property,
@@ -260,57 +267,44 @@ class _SchemaBuilder:
                 for branch in (*operation.base_branches, *operation.recursive_branches):
                     self._discover_constructors(branch.operations)
 
-    def _value_constructors(
-        self,
-        value: object,
-        seen: frozenset[str] = frozenset(),
-    ) -> set[str]:
-        if isinstance(value, ParseSymbol):
-            symbol = value.symbol
-            if isinstance(symbol, NonterminalCall):
-                if symbol.name in seen:
-                    return set()
-                try:
-                    production = self.productions_by_name[symbol.name]
-                except KeyError as error:
-                    raise ValueError(
-                        f"unknown production {symbol.name!r}"
-                    ) from error
-                return {
-                    name
-                    for alternative in production.alternatives
-                    for name in self._result_constructors(
-                        alternative.operations,
-                        seen | {symbol.name},
-                    )
-                }
-            return set()
-        if isinstance(value, ParseBranchValue):
-            return self._result_constructors(value.operations, seen)
-        if isinstance(value, DispatchValue):
-            return {
-                name
-                for branch in value.branches
-                for name in self._value_constructors(branch.value, seen)
-            }
-        return set()
-
-    def _result_constructors(
-        self,
-        operations: tuple[Operation, ...],
-        seen: frozenset[str] = frozenset(),
-    ) -> set[str]:
+    def _result_constructors(self, value: object) -> set[str]:
         result: set[str] = set()
-        for operation in operations:
-            if isinstance(operation, ConstructNode):
-                result.add(operation.constructor)
-            elif isinstance(operation, ParseSymbol) and isinstance(
-                operation.symbol, NonterminalCall
-            ):
-                result.update(self._value_constructors(operation, seen))
-            elif isinstance(operation, ResolvedRegion):
-                result.update(self._result_constructors(operation.operations, seen))
+        for source in _result_sources(value):
+            if isinstance(source, NonterminalCall):
+                if not self._production_results:
+                    self._index_production_results()
+                try:
+                    result.update(self._production_results[source.name])
+                except KeyError as error:
+                    raise ValueError(f"unknown production {source.name!r}") from error
+            else:
+                result.add(source)
         return result
+
+    def _index_production_results(self) -> None:
+        """Propagate each (production, constructor) pair once, including across cycles."""
+        results: dict[str, set[str]] = {
+            production.name: set() for production in self.parser_ir.productions
+        }
+        callers: dict[str, set[str]] = {}
+        for production in self.parser_ir.productions:
+            for alternative in production.alternatives:
+                for source in _result_sources(alternative.operations):
+                    if isinstance(source, NonterminalCall):
+                        if source.name not in results:
+                            raise ValueError(f"unknown production {source.name!r}")
+                        callers.setdefault(source.name, set()).add(production.name)
+                    else:
+                        results[production.name].add(source)
+
+        pending = [(name, node) for name, nodes in results.items() for node in nodes]
+        while pending:
+            callee, node = pending.pop()
+            for caller in callers.get(callee, ()):
+                if node not in results[caller]:
+                    results[caller].add(node)
+                    pending.append((caller, node))
+        self._production_results = results
 
     def _constructor(self, name: str) -> None:
         _validate_identifier(name, "constructor")
@@ -344,6 +338,33 @@ class _SchemaBuilder:
         ):
             raise ValueError(f"field name is reserved: {name}")
         fields.append(AstFieldSchema(name, category))
+
+
+def _result_sources(value: object) -> Iterator[str | NonterminalCall]:
+    """Collect direct constructors and calls without expanding other productions."""
+    if isinstance(value, tuple):
+        for operation in value:
+            yield from _result_sources(operation)
+    elif isinstance(value, ConstructNode):
+        yield value.constructor
+    elif isinstance(value, ParseSymbol) and isinstance(value.symbol, NonterminalCall):
+        yield value.symbol
+    elif isinstance(value, (ResolvedRegion, ParseBranchValue)):
+        yield from _result_sources(value.operations)
+    elif isinstance(value, DispatchValue):
+        for branch in value.branches:
+            yield from _result_sources(branch.value)
+    elif isinstance(value, (Dispatch, OptionalBranch)) and produces_transparent_value(value):
+        for branch in value.branches:
+            assert branch.result_index is not None
+            yield from _result_sources(branch.operations[branch.result_index])
+    elif isinstance(value, WrapOptional):
+        # Only the optional form can return its seed on exit.
+        yield from _result_sources(value.seed)
+        for branch in value.branches:
+            yield from _result_sources(branch.operations)
+    elif isinstance(value, WrapValue):
+        yield from _result_sources(value.value)
 
 
 def _validate_identifier(value: str, label: str) -> None:

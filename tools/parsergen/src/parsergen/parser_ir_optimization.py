@@ -10,10 +10,12 @@ from .canonical_select import (
     specialize_outcome,
 )
 from .decision_dag import (
+    CanonicalDecisionDag,
     CommitAlternative,
     DecisionPath,
     DecisionPathFact,
     ExitDecision,
+    LookaheadDecision,
     build_decision_dag,
     decision_paths,
 )
@@ -53,10 +55,12 @@ from .parser_ir import (
     UndefinedValue,
     WrapOptional,
     WrapValue,
+    produces_transparent_value,
 )
 
 
 MAX_PATH_SPECIALIZATION_EXTRA_OPERATIONS = 32
+MAX_PATH_SPECIALIZATION_PATHS = 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,9 +105,9 @@ def classify_semantic_transparency(
     if production.decision is not None:
         return TransparencyResult(False, "decision diagnostic boundary")
     if any(
-        span.path != production.source_span.path
+        operation.source_span.path != production.source_span.path
         for alternative in production.alternatives
-        for span in _operation_spans(alternative.operations)
+        for operation in _nested_operations(alternative.operations)
     ):
         return TransparencyResult(False, "source provenance boundary")
     if any(
@@ -122,28 +126,28 @@ def classify_semantic_transparency(
     return TransparencyResult(True, str(path_kinds[0]))
 
 
-def _operation_spans(operations: tuple[Operation, ...]):
+def _nested_operations(operations: tuple[Operation, ...]) -> Iterable[Operation]:
     for operation in operations:
-        yield operation.source_span
+        yield operation
         if isinstance(operation, (Dispatch, RepeatLoop)):
             for branch in operation.branches:
-                yield from _operation_spans(branch.operations)
+                yield from _nested_operations(branch.operations)
         elif isinstance(operation, ResolvedRegion):
-            yield from _operation_spans(operation.operations)
+            yield from _nested_operations(operation.operations)
         elif isinstance(operation, OptionalBranch):
             for branch in operation.branches:
-                yield from _operation_spans(branch.operations)
-            yield from _operation_spans(operation.exit_operations)
+                yield from _nested_operations(branch.operations)
+            yield from _nested_operations(operation.exit_operations)
         elif isinstance(operation, WrapOptional):
-            yield from _operation_spans((operation.seed,))
+            yield from _nested_operations((operation.seed,))
             for branch in operation.branches:
-                yield from _operation_spans(branch.operations)
+                yield from _nested_operations(branch.operations)
         elif isinstance(operation, WrapValue):
-            yield from _operation_spans((operation.seed,))
-            yield from _bound_operation_spans(operation.value)
+            yield from _nested_operations((operation.seed,))
+            yield from _bound_operations(operation.value)
         elif isinstance(operation, LeftFold):
             for branch in (*operation.base_branches, *operation.recursive_branches):
-                yield from _operation_spans(branch.operations)
+                yield from _nested_operations(branch.operations)
         elif isinstance(
             operation,
             (
@@ -155,15 +159,15 @@ def _operation_spans(operations: tuple[Operation, ...]):
             ),
         ):
             if operation.value is not None:
-                yield from _bound_operation_spans(operation.value)
+                yield from _bound_operations(operation.value)
 
 
-def _bound_operation_spans(value):
+def _bound_operations(value):
     if isinstance(value, ParseBranchValue):
-        yield from _operation_spans(value.operations)
+        yield from _nested_operations(value.operations)
     elif isinstance(value, DispatchValue):
         for branch in value.branches:
-            yield from _bound_operation_spans(branch.value)
+            yield from _bound_operations(branch.value)
 
 
 def _contains_semantic_operation(operations: tuple[Operation, ...]) -> bool:
@@ -211,6 +215,19 @@ def _transparent_path_kind(alternative: AlternativeIr) -> str | None:
 
 def optimize_parser_ir(parser_ir: ParserIr) -> ParserIr:
     recursive = _recursive_productions(parser_ir.productions)
+    # Copying a recursive wrapper can expose the same composition again on
+    # every pass, even when the original caller is outside its SCC. Ordinary
+    # calls inside a recursive operator body keep their production boundary.
+    recursive_controls = frozenset(
+        production.name
+        for production in parser_ir.productions
+        if production.name in recursive
+        and any(
+            isinstance(operation, (LeftFold, WrapOptional))
+            for alternative in production.alternatives
+            for operation in _nested_operations(alternative.operations)
+        )
+    )
     transparent = frozenset(
         production.name
         for production in parser_ir.productions
@@ -222,7 +239,7 @@ def optimize_parser_ir(parser_ir: ParserIr) -> ParserIr:
     )
     result = parser_ir
     for _ in range(max(1, len(parser_ir.productions) * 2)):
-        optimizer = _Optimizer(result, transparent)
+        optimizer = _Optimizer(result, transparent, recursive_controls)
         updated = replace(
             result,
             productions=tuple(
@@ -243,12 +260,14 @@ class _Optimizer:
         self,
         parser_ir: ParserIr,
         transparent: frozenset[str],
+        recursive_controls: frozenset[str],
     ) -> None:
         self.productions = {
             production.name: production
             for production in parser_ir.productions
         }
         self.transparent = transparent
+        self.recursive_controls = recursive_controls
         self.identifier_token_types = {
             definition.label: frozenset(definition.token_types)
             for definition in parser_ir.matcher_definitions
@@ -408,15 +427,19 @@ class _Optimizer:
         stack: tuple[str, ...],
     ) -> tuple[CanonicalDecision, tuple[BranchIr, ...]]:
         transformed = tuple(self.branch(branch, stack) for branch in branches)
+        if any(branch.path_facts is not None for branch in transformed):
+            # Another composition can split a canonical predicate. These
+            # bodies have already been specialized to the old exact paths.
+            return decision, transformed
         for position, branch in enumerate(transformed):
             call = _direct_parameter_free_call(branch.operations)
-            if call is None:
+            if call is None or call.name in stack:
                 continue
             callee = self.productions.get(call.name)
             if (
                 callee is None
                 or callee.parameters
-                or _production_contains_left_fold(callee)
+                or callee.name in self.recursive_controls
                 or _has_repeated_leading_semantic_action(callee)
             ):
                 continue
@@ -472,6 +495,9 @@ class _Optimizer:
         decision: CanonicalDecision,
         branches: tuple[BranchIr, ...],
     ) -> _PathSpecializationResult:
+        if not _fits_path_budget(decision.dag, MAX_PATH_SPECIALIZATION_PATHS):
+            # The composed choice remains valid with full, unspecialized bodies.
+            return _PathSpecializationResult(branches, False)
         branches_by_outcome: dict[AlternativeOutcome, BranchIr] = {}
         for branch in branches:
             if branch.outcome in branches_by_outcome:
@@ -569,9 +595,11 @@ class _Optimizer:
         result: list[Operation] = []
         for index, operation in enumerate(operations):
             if isinstance(operation, (ParseSymbol, DiscardSymbol)):
-                capture_value = (
-                    isinstance(operation, ParseSymbol)
-                    and result_index == index
+                # Accessing a constant's value or identifier text is observable
+                # even when the surrounding constructor owns the result.
+                capture_value = isinstance(operation, ParseSymbol) and (
+                    result_index == index
+                    or isinstance(operation.symbol, (Constant, IdentifierRef))
                 )
                 known = self._known_consume(
                     operation.symbol,
@@ -684,7 +712,11 @@ class _Optimizer:
         if accepted is None:
             return None
         fact = next((item for item in facts if item.offset == cursor), None)
-        if fact is None or not set(fact.predicate.token_types).issubset(accepted):
+        if (
+            fact is None
+            or "$" in fact.predicate.token_types
+            or not set(fact.predicate.token_types).issubset(accepted)
+        ):
             return None
         return ConsumeKnownSymbol(
             symbol,
@@ -713,14 +745,25 @@ class _Optimizer:
         facts: tuple[DecisionPathFact, ...],
         cursor: int,
     ) -> tuple[tuple[Operation, ...], int | None, int, bool] | None:
-        matching = tuple(
-            path
-            for path in decision_paths(operation.decision.dag)
-            if _path_is_proven(path, facts, cursor)
-        )
-        if len(matching) != 1:
-            return None
-        leaf = matching[0].leaf
+        dag = operation.decision.dag
+        leaf = dag.nodes[dag.root]
+        known = {fact.offset: set(fact.predicate.token_types) for fact in facts}
+        while isinstance(leaf, LookaheadDecision):
+            tokens = known.get(cursor + leaf.offset)
+            if not tokens:
+                return None
+            # Canonical predicates are disjoint. Partial overlap proves no edge.
+            target = next(
+                (
+                    edge.target
+                    for edge in leaf.edges
+                    if tokens.issubset(edge.predicate.token_types)
+                ),
+                None,
+            )
+            if target is None:
+                return None
+            leaf = dag.nodes[target]
         if isinstance(leaf, CommitAlternative):
             branches = tuple(
                 branch
@@ -743,7 +786,7 @@ class _Optimizer:
         ):
             exit_operations = operation.exit_operations
             exit_result_index = _result_index(exit_operations)
-            if _produces_value(operation):
+            if produces_transparent_value(operation):
                 exit_result_index = len(exit_operations)
                 exit_operations = (
                     *exit_operations,
@@ -825,14 +868,6 @@ def _direct_parameter_free_call(
     if not isinstance(symbol, NonterminalCall) or symbol.arguments:
         return None
     return symbol
-
-
-def _production_contains_left_fold(production: ProductionIr) -> bool:
-    return any(
-        isinstance(operation, LeftFold)
-        for alternative in production.alternatives
-        for operation in alternative.operations
-    )
 
 
 def _has_repeated_leading_semantic_action(
@@ -919,47 +954,31 @@ def _result_index(operations: tuple[Operation, ...]) -> int | None:
     indices = tuple(
         index
         for index, operation in enumerate(operations)
-        if _produces_value(operation)
+        if isinstance(operation, UndefinedValue) or produces_transparent_value(operation)
     )
     return indices[0] if len(indices) == 1 else None
 
 
-def _produces_value(operation: Operation) -> bool:
-    if isinstance(
-        operation,
-        (LeftFold, ReturnConstant, UndefinedValue, WrapOptional, WrapValue),
-    ):
-        return True
-    if isinstance(operation, ParseSymbol):
-        return isinstance(
-            operation.symbol,
-            (NonterminalCall, IdentifierRef, Constant),
-        )
-    if isinstance(operation, ConsumeKnownSymbol):
-        return operation.capture_value
-    if isinstance(operation, ResolvedRegion):
-        return operation.result_index is not None
-    if isinstance(operation, (Dispatch, OptionalBranch)):
-        return bool(operation.branches) and all(
-            branch.result_index is not None
-            for branch in operation.branches
-        )
-    return False
+def _fits_path_budget(dag: CanonicalDecisionDag, limit: int) -> bool:
+    """Count DAG suffixes once, saturating before expanding any path."""
+    counts: dict[int, int] = {}
 
+    def count(index: int) -> int:
+        if index not in counts:
+            node = dag.nodes[index]
+            if isinstance(node, LookaheadDecision):
+                total = 0
+                for edge in node.edges:
+                    total += count(edge.target)
+                    if total > limit:
+                        total = limit + 1
+                        break
+                counts[index] = total
+            else:
+                counts[index] = 1
+        return counts[index]
 
-def _path_is_proven(
-    path: DecisionPath,
-    facts: tuple[DecisionPathFact, ...],
-    cursor: int,
-) -> bool:
-    facts_by_offset = {fact.offset: fact for fact in facts}
-    return all(
-        (outer := facts_by_offset.get(cursor + inner.offset)) is not None
-        and set(outer.predicate.token_types).issubset(
-            inner.predicate.token_types
-        )
-        for inner in path.facts
-    )
+    return count(dag.root) <= limit
 
 
 def _branches_operation_tree_cost(

@@ -247,29 +247,25 @@ class _DagBuilder:
             )
         else:
             expected = self.semantics.expected_tokens(state)
-            grouped: dict[object, list[str]] = defaultdict(list)
-            successors: dict[object, _BuildState | tuple[CanonicalOutcome, ...]] = {}
+            # Sorted tokens establish the order of first occurrence for both
+            # groupings. Equal derivatives need only one recursive build.
+            grouped: dict[
+                _BuildState | tuple[CanonicalOutcome, ...], list[str]
+            ] = defaultdict(list)
             for token in expected:
                 if token == "$":
-                    end_outcomes = self.semantics.end_outcomes(state)
-                    signature: object = ("end", end_outcomes)
-                    successors[signature] = end_outcomes
+                    successor = self.semantics.end_outcomes(state)
                 else:
                     successor = self.semantics.normalize(
                         self.semantics.successor(state, token)
                     )
-                    signature = ("state", successor)
-                    successors[signature] = successor
-                grouped[signature].append(token)
+                grouped[successor].append(token)
 
-            edges: list[DecisionEdge] = []
-            for signature, tokens in sorted(
-                grouped.items(),
-                key=lambda item: tuple(item[1]),
-            ):
-                successor = successors[signature]
-                if signature[0] == "end":
-                    assert isinstance(successor, tuple)
+            # Distinct residuals (including EOF) can intern to the same child.
+            # Merge those predicates before the parent itself is interned.
+            by_child: dict[int, list[str]] = defaultdict(list)
+            for successor, tokens in grouped.items():
+                if isinstance(successor, tuple):
                     if len(successor) > 1:
                         raise ValueError(
                             "canonical decision remains ambiguous at lookahead limit"
@@ -280,16 +276,17 @@ class _DagBuilder:
                         else ImmediateError(expected)
                     )
                 else:
-                    assert isinstance(successor, _BuildState)
                     child = self.build_state(successor)
-                edges.append(
-                    DecisionEdge(TokenSetPredicate(tuple(tokens)), child)
-                )
+                by_child[child].extend(tokens)
+            edges = tuple(
+                DecisionEdge(TokenSetPredicate(tuple(sorted(tokens))), child)
+                for child, tokens in by_child.items()
+            )
             target = self.intern(
                 LookaheadDecision(
                     state.offset,
                     expected,
-                    tuple(edges),
+                    edges,
                 )
             )
         self.state_nodes[state] = target
@@ -376,24 +373,6 @@ def evaluate_decision(
     return node
 
 
-def grouped_decision_edges(
-    node: LookaheadDecision,
-) -> tuple[DecisionEdge, ...]:
-    token_types_by_target: dict[int, set[str]] = defaultdict(set)
-    target_order: list[int] = []
-    for edge in node.edges:
-        if edge.target not in token_types_by_target:
-            target_order.append(edge.target)
-        token_types_by_target[edge.target].update(edge.predicate.token_types)
-    return tuple(
-        DecisionEdge(
-            TokenSetPredicate(tuple(sorted(token_types_by_target[target]))),
-            target,
-        )
-        for target in target_order
-    )
-
-
 def decision_paths(
     dag: CanonicalDecisionDag,
 ) -> tuple[DecisionPath, ...]:
@@ -409,7 +388,7 @@ def decision_paths(
             return
         if any(fact.offset == node.offset for fact in facts):
             raise ValueError("decision path reads one offset twice")
-        for edge in grouped_decision_edges(node):
+        for edge in node.edges:
             visit(
                 edge.target,
                 (*facts, DecisionPathFact(node.offset, edge.predicate)),
@@ -422,18 +401,13 @@ def decision_paths(
 def emitted_predicate_token_sets(
     dag: CanonicalDecisionDag,
 ) -> tuple[tuple[str, ...], ...]:
-    result: list[tuple[str, ...]] = []
-
-    def visit(node_index: int) -> None:
-        node = dag.nodes[node_index]
-        if not isinstance(node, LookaheadDecision):
-            return
-        for edge in grouped_decision_edges(node):
-            result.append(edge.predicate.token_types)
-            visit(edge.target)
-
-    visit(dag.root)
-    return tuple(result)
+    """Count each DAG predicate once, independently of target code layout."""
+    return tuple(
+        edge.predicate.token_types
+        for node in dag.nodes
+        if isinstance(node, LookaheadDecision)
+        for edge in node.edges
+    )
 
 
 def aggregate_decision_dag_metrics(
@@ -576,6 +550,49 @@ def _verifier_eof_outcomes(
     return tuple(outcomes)
 
 
+def _validated_targets(
+    node: LookaheadDecision,
+    nodes: tuple[DecisionNode, ...],
+) -> dict[str, int]:
+    if not node.edges:
+        raise ValueError("DAG lookahead test must have at least one edge")
+    targets: dict[str, int] = {}
+    children: set[int] = set()
+    previous: str | None = None
+    for edge in node.edges:
+        if not 0 <= edge.target < len(nodes):
+            raise ValueError("DAG edge is out of range")
+        if edge.target in children:
+            raise ValueError("DAG edges have a duplicate target")
+        children.add(edge.target)
+        tokens = edge.predicate.token_types
+        if not tokens or tuple(sorted(set(tokens))) != tokens:
+            raise ValueError("DAG edge predicate must be sorted, unique, and non-empty")
+        for token in tokens:
+            if token == "$" and isinstance(nodes[edge.target], LookaheadDecision):
+                raise ValueError("DAG EOF edge must target a leaf")
+            if token in targets:
+                raise ValueError("DAG edge predicates overlap")
+            targets[token] = edge.target
+        if previous is not None and previous >= tokens[0]:
+            raise ValueError("DAG edges are not in canonical order")
+        previous = tokens[0]
+    if tuple(sorted(targets)) != node.expected:
+        raise ValueError("DAG edge predicates do not cover expected tokens")
+    return targets
+
+
+def validate_decision_structure(dag: CanonicalDecisionDag) -> dict[int, dict[str, int]]:
+    """Validate canonical edges, including those in a supplied Parser IR."""
+    if not 0 <= dag.root < len(dag.nodes):
+        raise ValueError("DAG root is out of range")
+    return {
+        node_id: _validated_targets(node, dag.nodes)
+        for node_id, node in enumerate(dag.nodes)
+        if isinstance(node, LookaheadDecision)
+    }
+
+
 def validate_decision_dag(
     source: CanonicalDecisionSource,
     dag: CanonicalDecisionDag,
@@ -585,13 +602,8 @@ def validate_decision_dag(
         raise ValueError("DAG production does not match decision source")
     if dag.lookahead != source.lookahead:
         raise ValueError("DAG lookahead does not match decision source")
-    if not 0 <= dag.root < len(dag.nodes):
-        raise ValueError("DAG root is out of range")
-    for node in dag.nodes:
-        if isinstance(node, LookaheadDecision) and any(
-            not 0 <= edge.target < len(dag.nodes) for edge in node.edges
-        ):
-            raise ValueError("DAG edge is out of range")
+    # Verify structure once even if several source states reach a shared test.
+    transitions = validate_decision_structure(dag)
 
     initial = _VerifyState(
         0,
@@ -615,7 +627,7 @@ def validate_decision_dag(
             for language_id, _ in state.residuals
         )
         if not viable:
-            if not isinstance(node, ImmediateError):
+            if node != ImmediateError(()):
                 raise ValueError("DAG must reject a state without outcomes")
             return
         if len(viable) == 1:
@@ -633,14 +645,7 @@ def validate_decision_dag(
         expected = _verifier_expected_tokens(source, state)
         if node.expected != expected:
             raise ValueError("DAG expected tokens do not match source")
-        targets: dict[str, int] = {}
-        for edge in node.edges:
-            for token in edge.predicate.token_types:
-                if token in targets:
-                    raise ValueError("DAG edge predicates overlap")
-                targets[token] = edge.target
-        if tuple(sorted(targets)) != expected:
-            raise ValueError("DAG edge predicates do not cover expected tokens")
+        targets = transitions[node_id]
         for token in expected:
             target = targets[token]
             if token == "$":
