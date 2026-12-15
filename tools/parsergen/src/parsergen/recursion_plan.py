@@ -800,11 +800,11 @@ def _walk_operations(operations: tuple[Operation, ...]):
                 yield from _walk_operations(branch.operations)
             yield from _walk_operations(operation.exit_operations)
         elif isinstance(operation, WrapOptional):
-            yield operation.seed
+            yield from _walk_operations((operation.seed,))
             for branch in operation.branches:
                 yield from _walk_operations(branch.operations)
         elif isinstance(operation, WrapValue):
-            yield operation.seed
+            yield from _walk_operations((operation.seed,))
             yield from _walk_bound_value_operations(operation.value)
         elif isinstance(operation, LeftFold):
             for branch in (*operation.base_branches, *operation.recursive_branches):

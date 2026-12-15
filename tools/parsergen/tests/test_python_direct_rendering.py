@@ -993,6 +993,28 @@ def test_recursive_region_does_not_mix_local_and_outer_builders(recursive_inner:
     assert "ЭтотУзел.Inside" not in bsl
 
 
+def test_recursive_wrapper_preserves_outer_constructor_across_its_seed() -> None:
+    from parsergen.parser_ir import ConstructNode
+
+    _, ir, source = _generate("<S> ::= <Leaf> Next => <S> | @End STOP\n<Leaf> ::= @Leaf ITEM")
+    production, leaf = ir.productions
+    first, second = production.alternatives
+    wrapper, = first.operations
+    span = first.source_span
+    seed = ResolvedRegion((ConstructNode("Inner", span), wrapper.seed), 1, span)
+    first = replace(
+        first, operations=(ConstructNode("Outer", span), replace(wrapper, seed=seed)), result_index=1,
+    )
+    ir = replace(ir, productions=(replace(production, alternatives=(first, second)), leaf))
+
+    bsl = generate_canonical_parser(source, ir, {"start": "S"}).module_text
+    assert "СтекПродолжений" not in bsl
+    assert "ЭтотУзел = ЭлементыМоделиЗапроса.Inner(" not in bsl
+    generated = generate_python_semantic_parser(source, ir, {"start": "S"})
+    namespace, result = _execute(generated.module_text, [Token("ITEM"), Token("STOP")])
+    assert type(result) is namespace["Outer"]
+
+
 def test_direct_constructor_locals_are_unique_across_constructor_field_pairs() -> None:
     _, parser_ir, source = _generate(
         "<S> ::= @A_B C = FIRST -= <Inner>\n<Inner> ::= @A B_C = SECOND"
